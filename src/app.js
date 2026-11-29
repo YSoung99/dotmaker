@@ -404,10 +404,9 @@ async function batch(files) {
     const label = `여러 장 도트화 중 (${k + 1}/${files.length}) · ${file.name}`;
     try {
       state.operation = label; state.error = null; update();
-      const original = await decode(file);
-      submittedSettings = settings;
-      const data = await engine.request('open', { original, w: size[0], h: size[1], settings }, label);
-      applyOpened(data, original, file.name);
+      const decoded = await decode(file);
+      const original = { w: decoded.w, h: decoded.h, data: decoded.data };
+      const data = await engine.request('batchDot', { original, w: size[0], h: size[1], settings }, label, [original.data.buffer]);
       const picture = scaled(data.dotted, scale);
       const blob = await encodePNG(picture);
       await desktop.writeToFolder(outputName(file.name, 'dot', data.dotted, scale), new Uint8Array(await blob.arrayBuffer()));

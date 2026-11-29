@@ -10,6 +10,15 @@ const cancelError = () => Object.assign(new DotError('취소했습니다.'), { c
 
 const picture = raster => ({ w: raster.grid.w, h: raster.grid.h, bytes: raster.straightBytes() });
 
+/** 결과 객체 안의 모든 TypedArray 버퍼를 Transferable 목록으로 모은다(중복 제거). */
+function collectBuffers(node, set = new Set()) {
+  if (!node || typeof node !== 'object') return [...set];
+  if (ArrayBuffer.isView(node)) { set.add(node.buffer); return [...set]; }
+  if (Array.isArray(node)) { for (const item of node) collectBuffers(item, set); }
+  else { for (const value of Object.values(node)) collectBuffers(value, set); }
+  return [...set];
+}
+
 /** 원본 보존은 투명 그림의 떨어진 장식까지 살리고 원본에서 바로 격자를 읽어, 캐릭터·축소를 따로 둔다. */
 function faithfulParts() {
   const { w, h } = current;
@@ -53,6 +62,14 @@ async function handle(job) {
       const { original, w, h, settings } = job;
       current = await load(original, w, h, settings, progress, Boolean(job.whole));
       await finish(job.id, settings, progress);
+    } else if (job.type === 'batchDot') {
+      // 여러 장 일괄 도트화: 현재 작업 중인 그림(current)을 건드리지 않고 독립 처리한다.
+      const { original, w, h, settings } = job;
+      const item = await load(original, w, h, settings, progress, Boolean(job.whole));
+      const reduced = settings.gridPhase && settings.method === 'faithful' ? reduceAligned(item.subject, w, h) : reduceDirect(item.subject, w, h);
+      const dotted = await renderDot(item.subject, reduced, settings, progress);
+      const dot = picture(dotted.image);
+      self.postMessage({ id: job.id, type: 'done', dotted: dot }, [dot.bytes.buffer]);
     } else if (job.type === 'resize') {
       // 결과 크기가 바뀌면 '자동' AI 업스케일을 쓸지가 달라질 수 있다.
       if (needsReload(job.settings, job.w, job.h)) {
@@ -73,18 +90,21 @@ async function handle(job) {
       // JEV에 물을 항목(확대 그림·후보·바꿀 칸). 요청은 화면이 프로그램 본체를 거쳐 보낸다.
       const { subject, reduced } = faithfulParts();
       const now = Raster.fromStraight(job.current.bytes, job.current.w, job.current.h);
-      self.postMessage({ id: job.id, type: 'done', ...jevProbes(subject, reduced, now, job.focus) });
+      const reply = { id: job.id, type: 'done', ...jevProbes(subject, reduced, now, job.focus) };
+      self.postMessage(reply, collectBuffers(reply));
     } else if (job.type === 'jevStrokes') {
       // JEV 선·색 비교 1단계: 원본(캐릭터)과 선 처리 후보
       const { subject, reduced } = faithfulParts();
       current.jevStrokes = strokeCandidates(reduced);
-      self.postMessage({ id: job.id, type: 'done', reference: picture(subject),
-        candidates: current.jevStrokes.map(c => ({ label: c.label, picture: picture(c.image) })) });
+      const reply = { id: job.id, type: 'done', reference: picture(subject),
+        candidates: current.jevStrokes.map(c => ({ label: c.label, picture: picture(c.image) })) };
+      self.postMessage(reply, collectBuffers(reply));
     } else if (job.type === 'jevFills') {
       // 2단계: 고른 선 처리로 채색 후보
       if (!current.jevStrokes) throw new DotError('다시 비교해 주세요.');
       const fills = fillCandidates(current.jevStrokes[job.index], faithfulParts().reduced);
-      self.postMessage({ id: job.id, type: 'done', candidates: fills.map(c => ({ label: c.label, picture: picture(c.image) })) });
+      const reply = { id: job.id, type: 'done', candidates: fills.map(c => ({ label: c.label, picture: picture(c.image) })) };
+      self.postMessage(reply, collectBuffers(reply));
     } else if (job.type === 'jevRender') {
       // JEV 자동 선택: 설정 후보마다 그린 결과
       const parts = faithfulParts(), results = [];
@@ -93,7 +113,8 @@ async function handle(job) {
         const dotted = await renderDot(parts.subject, base, settings, progress, parts.candidates);
         results.push({ reduced: picture(base.image), dotted: picture(dotted.image), status: dotStatus(settings, dotted) });
       }
-      self.postMessage({ id: job.id, type: 'done', results });
+      const reply = { id: job.id, type: 'done', results };
+      self.postMessage(reply, collectBuffers(reply));
     } else if (job.type === 'subject') {
       // 클라우드 AI에 보낼 캐릭터 그림
       const subject = picture(current.subject);

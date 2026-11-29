@@ -131,6 +131,7 @@ export class Raster {
   }
   /** Raster(CGImage, width:, height:) — 항상 고품질 보간 */
   static from(image, width = image.w, height = image.h) {
+    if (width === image.w && height === image.h) return Raster.fromPremultiplied(image.data, width, height);
     const drawn = draw(image, width, height, { x: 0, y: 0, w: width, h: height }, false);
     return Raster.fromPremultiplied(drawn, width, height);
   }
@@ -949,27 +950,44 @@ export function reduceDirect(subject, w, h, phase = [0, 0]) {
   const output = new Raster(w, h);
   const cells = Array.from({ length: w * h }, () => ({ fill: CLEAR, ink: BLACK, cover: 0, dark: 0, accent: 0, accentColor: CLEAR }));
   for (let v = 0; v < sh; v++) {
+    const rowList = rows[v];
     for (let u = 0; u < sw; u++) {
-      const average = new Acc(), fill = new Acc(), ink = new Acc(), accent = new Acc();
-      for (const [row, rowLength] of rows[v]) {
-        for (const [column, columnLength] of columns[u]) {
-          const p = sp[row * sW + column];
-          if (A(p) === 0) continue;
-          const weight = rowLength * columnLength;
-          average.add(p, weight);
-          if (light(p) < 110) ink.add(p, weight); else fill.add(p, weight);
-          if (chroma(p) >= 28 && light(p) >= 100) accent.add(p, weight);
+      let avR = 0, avG = 0, avB = 0, avW = 0;
+      let flR = 0, flG = 0, flB = 0, flW = 0;
+      let ikR = 0, ikG = 0, ikB = 0, ikW = 0;
+      let acR = 0, acG = 0, acB = 0, acW = 0;
+      const colList = columns[u];
+      for (let ri = 0; ri < rowList.length; ri++) {
+        const rowOffset = rowList[ri][0] * sW, rowLength = rowList[ri][1];
+        for (let ci = 0; ci < colList.length; ci++) {
+          const p = sp[rowOffset + colList[ci][0]];
+          const pa = p & 255;
+          if (pa === 0) continue;
+          const a = pa * rowLength * colList[ci][1];
+          const pr = p >>> 24, pg = (p >>> 16) & 255, pb = (p >>> 8) & 255;
+          avR += pr * a; avG += pg * a; avB += pb * a; avW += a;
+          const lum = (54 * pr + 183 * pg + 19 * pb) >> 8;
+          if (lum < 110) { ikR += pr * a; ikG += pg * a; ikB += pb * a; ikW += a; }
+          else { flR += pr * a; flG += pg * a; flB += pb * a; flW += a; }
+          if (lum >= 100) {
+            const hi = pr > pg ? (pr > pb ? pr : pb) : (pg > pb ? pg : pb);
+            const lo = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+            if (hi - lo >= 28) { acR += pr * a; acG += pg * a; acB += pb * a; acW += a; }
+          }
         }
       }
-      const cover = Math.floor(average.weight / area);
+      const cover = Math.floor(avW / area);
       if (!(cover > 0)) continue;
-      const dark = Math.floor(ink.weight * 100 / average.weight);
-      const accentShare = Math.floor(accent.weight * 100 / average.weight);
-      const mean = average.color, fillColor = fill.weight === 0 ? mean : fill.color;
+      const dark = Math.floor(ikW * 100 / avW);
+      const accentShare = Math.floor(acW * 100 / avW);
+      const mean = pack(Math.floor(avR / avW), Math.floor(avG / avW), Math.floor(avB / avW));
+      const fillColor = flW === 0 ? mean : pack(Math.floor(flR / flW), Math.floor(flG / flW), Math.floor(flB / flW));
+      const inkColor = ikW <= 0 ? BLACK : pack(Math.floor(ikR / ikW), Math.floor(ikG / ikW), Math.floor(ikB / ikW));
+      const accentColor = acW <= 0 ? BLACK : pack(Math.floor(acR / acW), Math.floor(acG / acW), Math.floor(acB / acW));
       const i = (v + y) * w + u + x;
-      cells[i] = { fill: fillColor, ink: ink.color, cover, dark, accent: accentShare, accentColor: accent.color };
+      cells[i] = { fill: fillColor, ink: inkColor, cover, dark, accent: accentShare, accentColor };
       // 여러 원본 픽셀이 받치는 선은 대비를 되살린다.
-      const p = dark >= 25 && dark < 75 && cover >= 150 ? mixed(mean, ink.color, Math.trunc((dark - 20) / 2)) : mean;
+      const p = dark >= 25 && dark < 75 && cover >= 150 ? mixed(mean, inkColor, Math.trunc((dark - 20) / 2)) : mean;
       output.px[i] = withAlpha(p, cover);
     }
   }
@@ -1051,12 +1069,21 @@ export function snapColors(input, reduced, subject) {
       const i = (v + oy) * w + u + ox, p = input.px[i];
       if (A(p) < 128) continue;
       const x0 = Math.max(0, Math.trunc(u * cw) - mx), x1 = Math.min(W, Math.trunc((u + 1) * cw) + mx);
-      let best = null, bestDistance = Infinity;
-      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-        const q = sp[y * W + x];
-        if (A(q) < 128) continue;
-        const d = distance(p, q);
-        if (d < bestDistance) { bestDistance = d; best = q; }
+      let best = null, bestDistance = Infinity, prev = -1;
+      const pr = p >>> 24, pg = (p >>> 16) & 255, pb = (p >>> 8) & 255;
+      outer: for (let y = y0; y < y1; y++) {
+        const row = y * W;
+        for (let x = x0; x < x1; x++) {
+          const q = sp[row + x];
+          if (q === prev || (q & 255) < 128) continue;
+          prev = q;
+          const dr = pr - (q >>> 24), dg = pg - ((q >>> 16) & 255), db = pb - ((q >>> 8) & 255);
+          const d = dr * dr + dg * dg * 2 + db * db;
+          if (d < bestDistance) {
+            bestDistance = d; best = q;
+            if (d === 0) break outer;
+          }
+        }
       }
       if (best !== null) output.px[i] = withAlpha(best, A(p));
     }
