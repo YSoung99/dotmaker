@@ -105,7 +105,8 @@ function loadOrt(progress) {
     const js = await aiFile('ortJs', progress);
     const mjs = await aiFile('ortMjs', progress);
     const wasm = await aiFile('ortWasm', progress);
-    importScripts(blobURL(js, 'text/javascript'));
+    const jsUrl = blobURL(js, 'text/javascript');
+    try { importScripts(jsUrl); } finally { URL.revokeObjectURL(jsUrl); }
     self.ort.env.wasm.wasmPaths = { mjs: blobURL(mjs, 'text/javascript') };
     self.ort.env.wasm.wasmBinary = wasm;
     return self.ort;
@@ -199,10 +200,18 @@ async function removeBackground(image, progress) {
     }
   }
   const session = entry.session;
-  const feeds = { [session.inputNames[0]]: new self.ort.Tensor('float32', input, [1, 3, s, s]) };
-  const output = (await runSafely(entry, feeds, progress))[session.outputNames[0]].data;
+  const inTensor = new self.ort.Tensor('float32', input, [1, 3, s, s]);
+  let results;
+  try {
+    results = await runSafely(entry, { [session.inputNames[0]]: inTensor }, progress);
+  } finally {
+    inTensor.dispose?.();
+  }
+  const outTensor = results[entry.session.outputNames[0]];
+  const output = outTensor.data;
   const crop = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) crop[y * w + x] = output[(y + top) * s + x + left];
+  outTensor.dispose?.();
   const mask = bilinear(crop, w, h, w0, h0, 1);
   const out = new Uint8Array(w0 * h0 * 4);
   // 모델은 몸통도 0.85~0.99로만 확신해서 그대로 쓰면 캐릭터 전체가 비친다(맥판과 같은 보정).
@@ -277,16 +286,16 @@ async function upscaleImage(image, id, progress) {
   for (let i = 0; i < w * h; i++) { solid[i] = rgba[i * 4 + 3] >= 16; if (rgba[i * 4 + 3] < 255) transparent = true; }
   if (transparent) {
     // 가장 가까운 그림 픽셀의 색으로 투명한 곳을 채운다(배경색이 테두리로 번져 들지 않게).
-    const queue = [];
-    for (let i = 0; i < w * h; i++) if (solid[i]) queue.push(i);
-    for (let n = 0; n < queue.length; n++) {
-      const i = queue[n], x = i % w;
-      for (const j of [x > 0 ? i - 1 : -1, x + 1 < w ? i + 1 : -1, i - w, i + w]) {
-        if (j < 0 || j >= w * h || solid[j]) continue;
-        solid[j] = 1;
-        for (let k = 0; k < 3; k++) rgba[j * 4 + k] = rgba[i * 4 + k];
-        queue.push(j);
-      }
+    const total = w * h, queue = new Int32Array(total);
+    let tail = 0;
+    for (let i = 0; i < total; i++) if (solid[i]) queue[tail++] = i;
+    for (let head = 0; head < tail; head++) {
+      const i = queue[head], x = i % w;
+      const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+      if (x > 0 && !solid[i - 1]) { const j = i - 1; solid[j] = 1; rgba[j * 4] = r; rgba[j * 4 + 1] = g; rgba[j * 4 + 2] = b; queue[tail++] = j; }
+      if (x + 1 < w && !solid[i + 1]) { const j = i + 1; solid[j] = 1; rgba[j * 4] = r; rgba[j * 4 + 1] = g; rgba[j * 4 + 2] = b; queue[tail++] = j; }
+      if (i >= w && !solid[i - w]) { const j = i - w; solid[j] = 1; rgba[j * 4] = r; rgba[j * 4 + 1] = g; rgba[j * 4 + 2] = b; queue[tail++] = j; }
+      if (i + w < total && !solid[i + w]) { const j = i + w; solid[j] = 1; rgba[j * 4] = r; rgba[j * 4 + 1] = g; rgba[j * 4 + 2] = b; queue[tail++] = j; }
     }
   }
   // 타일은 모두 같은 크기(WebGPU가 모양마다 셰이더를 다시 만들지 않게)로 겹쳐 돌리고, 겹친 곳은 비율로 섞어 이음새를 없앤다.
@@ -305,8 +314,15 @@ async function upscaleImage(image, id, progress) {
         for (let k = 0; k < 3; k++) input[k * nw * nh + y * nw + x] = rgba[s + k] / 255;
       }
       const session = entry.session;
-      const feeds = { [session.inputNames[0]]: new self.ort.Tensor('float32', input, [1, 3, nh, nw]) };
-      const result = (await runSafely(entry, feeds, progress))[session.outputNames[0]].data;
+      const inTensor = new self.ort.Tensor('float32', input, [1, 3, nh, nw]);
+      let results;
+      try {
+        results = await runSafely(entry, { [session.inputNames[0]]: inTensor }, progress);
+      } finally {
+        inTensor.dispose?.();
+      }
+      const outTensor = results[entry.session.outputNames[0]];
+      const result = outTensor.data;
       const rowWeights = wy[ti], colWeights = wx[tj];
       for (let y = 0; y < nh * 4; y++) {
         for (let x = 0; x < nw * 4; x++) {
@@ -315,6 +331,7 @@ async function upscaleImage(image, id, progress) {
           for (let k = 0; k < 3; k++) out[d + k] += Math.min(1, Math.max(0, result[k * plane + s])) * 255 * weight;
         }
       }
+      outTensor.dispose?.();
     }
   }
   // 투명도: 키운 크기로 부드럽게 늘린 뒤 프리멀티플라이 바이트로 돌려준다.

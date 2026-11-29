@@ -1,4 +1,4 @@
-# PR·푸시마다: 스냅샷 테스트와 Windows 설치판의 화면·저장 검증
+# PR·푸시마다: 리눅스·윈도우·맥 스냅샷 테스트와 설치판의 화면·저장·새 기능 검증
 name: 빌드·테스트
 
 on:
@@ -43,4 +43,25 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - run: npm test
+      - run: npm exec --no -- electron test/outline-smoke.cjs
       - run: node test/windows-install-smoke.cjs
+
+  macos-install:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/imago/go.mod
+          cache-dependency-path: tools/imago/go.sum
+      - run: npm ci
+      - run: npm run dist:mac
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - run: npm test
+      - run: npm exec --no -- electron test/outline-smoke.cjs
+      - run: node test/macos-install-smoke.cjs

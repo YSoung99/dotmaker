@@ -13,11 +13,11 @@ const pica = `/*! pica 10.0.3\n${read('node_modules/pica/LICENSE')}*/\n${read('n
 await buildAdaptive({ platform, arch });
 const parts = {
   '/*CORE*/': core,
-  '/*FILES*/': [read('src/files.js'), read('src/lab-core.js'), read('src/maple.js')].join('\n'),
+  '/*FILES*/': [read('src/files.js'), read('src/lab-core.js'), read('src/lab-extra.js'), read('src/maple.js')].join('\n'),
   '/*AI*/': [read('src/ai.js'), read('src/mobile-sam.js'), read('src/jev-core.js')].join('\n'),
   '/*WORKER*/': [await buildImago(), pica, read('src/dot-resize.js'), read('src/lab2-core.js'), read('src/worker.js')].join('\n'),
   '/*APP*/': [read('src/settings.js'), read('src/png.js').replace(/^export /gm, ''), read('src/cloud.js'),
-    read('src/jev-app.js'), read('src/lab.js'), read('src/lab2.js'), read('src/app.js').replace('__VERSION__', version)].join('\n'),
+    read('src/jev-app.js'), read('src/lab.js'), read('src/lab2.js'), read('src/retouch.js'), read('src/app.js').replace('__VERSION__', version)].join('\n'),
 };
 let html = read('src/app.html');
 for (const [mark, text] of Object.entries(parts)) {

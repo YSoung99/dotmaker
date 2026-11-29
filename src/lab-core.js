@@ -42,39 +42,55 @@ function labVote(source, wanted, protect, region = null, preserveAlpha = false) 
   const src = source.bytes, palette = labAutoPalette(source, LAB_VOTE_COLORS, region), K = palette.length;
   const luma = palette.map(c => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
   const nearest = new Int16Array(32768).fill(-1);
-  const labelAt = i => {
+  const pixelCount = source.w * source.h;
+  const labels = new Int16Array(pixelCount);
+  for (let p = 0; p < pixelCount; p++) {
+    const i = p * 4;
+    if (src[i + 3] === 0) { labels[p] = -1; continue; }
     const key = ((src[i] >> 3) << 10) | ((src[i + 1] >> 3) << 5) | (src[i + 2] >> 3);
-    if (nearest[key] < 0) nearest[key] = labNearest(src[i], src[i + 1], src[i + 2], palette);
-    return nearest[key];
-  };
+    let l = nearest[key];
+    if (l < 0) nearest[key] = l = labNearest(src[i], src[i + 1], src[i + 2], palette);
+    labels[p] = l;
+  }
   const spans = (n, size) => Array.from({ length: n }, (_, k) => { const a = Math.floor(k * size / n); return [a, Math.max(a + 1, Math.floor((k + 1) * size / n))]; });
   const xs = spans(w, source.w), ys = spans(h, source.h);
   // 가운데에 가까운 픽셀일수록 큰 표(가장자리는 1/4)
-  const weight = (u, [a, b]) => 0.25 + 0.75 * (1 - Math.abs(u + 0.5 - (a + b) / 2) / ((b - a) / 2));
-  const each = (x, y, visit) => {
-    for (let v = ys[y][0]; v < ys[y][1]; v++) for (let u = xs[x][0]; u < xs[x][1]; u++) {
-      const i = (v * source.w + u) * 4;
-      if (src[i + 3] > 0) visit(i, src[i + 3] / 255, weight(u, xs[x]) * weight(v, ys[y]));
-    }
-  };
+  const weight = (u, a, b) => 0.25 + 0.75 * (1 - Math.abs(u + 0.5 - (a + b) / 2) / ((b - a) / 2));
+  const wx = xs.map(([a, b]) => { const arr = new Float64Array(b - a); for (let u = a; u < b; u++) arr[u - a] = weight(u, a, b); return arr; });
+  const wy = ys.map(([a, b]) => { const arr = new Float64Array(b - a); for (let v = a; v < b; v++) arr[v - a] = weight(v, a, b); return arr; });
   // 칸마다 라벨별 넓이(area)와 표(votes). 절반 넘게 투명한 칸은 투명(-1).
-  const area = new Float32Array(w * h * K), votes = new Float32Array(w * h * K), filled = new Float32Array(w * h), chosen = new Int16Array(w * h).fill(-1);
+  // protect가 꺼져 있으면 칸당 임시 배열 하나만 재사용해 큰 그림에서 수십 MB 할당을 줄인다.
+  const area = protect ? new Float32Array(w * h * K) : null;
+  const cellVotes = new Float32Array(K);
+  const filled = new Float32Array(w * h), chosen = new Int16Array(w * h).fill(-1);
   const marked = region && new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const c = y * w + x, base = c * K;
-    each(x, y, (i, alpha, centre) => {
-      const l = labelAt(i);
-      area[base + l] += alpha;
-      const important = region?.[i / 4];
-      if (important) marked[c] = 1;
-      votes[base + l] += alpha * centre * (important ? 8 : 1);
-      filled[c] += alpha;
-    });
-    const pixels = (ys[y][1] - ys[y][0]) * (xs[x][1] - xs[x][0]);
-    if (filled[c] === 0 || (!preserveAlpha && filled[c] < pixels * 0.5)) continue;
-    let best = 0;
-    for (let l = 1; l < K; l++) if (votes[base + l] > votes[base + best]) best = l;
-    chosen[c] = best;
+  for (let y = 0; y < h; y++) {
+    const [y0, y1] = ys[y], wyRow = wy[y];
+    for (let x = 0; x < w; x++) {
+      const [x0, x1] = xs[x], wxCol = wx[x];
+      const c = y * w + x, base = c * K;
+      cellVotes.fill(0);
+      let fillSum = 0;
+      for (let v = y0; v < y1; v++) {
+        const wv = wyRow[v - y0], rowOff = v * source.w;
+        for (let u = x0; u < x1; u++) {
+          const p = rowOff + u, l = labels[p];
+          if (l < 0) continue;
+          const alpha = src[p * 4 + 3] / 255;
+          if (area) area[base + l] += alpha;
+          const important = region?.[p];
+          if (important) marked[c] = 1;
+          cellVotes[l] += alpha * (wxCol[u - x0] * wv) * (important ? 8 : 1);
+          fillSum += alpha;
+        }
+      }
+      filled[c] = fillSum;
+      const pixels = (y1 - y0) * (x1 - x0);
+      if (fillSum === 0 || (!preserveAlpha && fillSum < pixels * 0.5)) continue;
+      let best = 0;
+      for (let l = 1; l < K; l++) if (cellVotes[l] > cellVotes[best]) best = l;
+      chosen[c] = best;
+    }
   }
   let kept = 0;
   if (protect) {
@@ -115,17 +131,25 @@ function labVote(source, wanted, protect, region = null, preserveAlpha = false) 
   }
   // 색: 이긴 라벨을 가진 원본 픽셀의 평균(가운데 가중)
   const out = new Uint8ClampedArray(w * h * 4);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const c = y * w + x;
-    if (chosen[c] < 0) continue;
-    let r = 0, g = 0, b = 0, n = 0;
-    each(x, y, (i, alpha, centre) => {
-      if (labelAt(i) !== chosen[c]) return;
-      const t = alpha * centre * (region?.[i / 4] ? 8 : 1);
-      r += src[i] * t; g += src[i + 1] * t; b += src[i + 2] * t; n += t;
-    });
-    out[c * 4] = Math.round(r / n); out[c * 4 + 1] = Math.round(g / n); out[c * 4 + 2] = Math.round(b / n);
-    out[c * 4 + 3] = preserveAlpha ? Math.round(255 * filled[c] / ((xs[x][1] - xs[x][0]) * (ys[y][1] - ys[y][0]))) : 255;
+  for (let y = 0; y < h; y++) {
+    const [y0, y1] = ys[y], wyRow = wy[y];
+    for (let x = 0; x < w; x++) {
+      const c = y * w + x, want = chosen[c];
+      if (want < 0) continue;
+      const [x0, x1] = xs[x], wxCol = wx[x];
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let v = y0; v < y1; v++) {
+        const wv = wyRow[v - y0], rowOff = v * source.w;
+        for (let u = x0; u < x1; u++) {
+          const p = rowOff + u;
+          if (labels[p] !== want) continue;
+          const i = p * 4, t = (src[i + 3] / 255) * (wxCol[u - x0] * wv) * (region?.[p] ? 8 : 1);
+          r += src[i] * t; g += src[i + 1] * t; b += src[i + 2] * t; n += t;
+        }
+      }
+      out[c * 4] = Math.round(r / n); out[c * 4 + 1] = Math.round(g / n); out[c * 4 + 2] = Math.round(b / n);
+      out[c * 4 + 3] = preserveAlpha ? Math.round(255 * filled[c] / ((x1 - x0) * (y1 - y0))) : 255;
+    }
   }
   return { w, h, bytes: out, scale, kept };
 }
@@ -203,21 +227,23 @@ function labAutoPalette(picture, count, importance = null) {
     }
     return best;
   };
-  const boxes = [points];
+  const makeBox = list => ({ list, split: list.length >= 2 ? spread(list) : null });
+  const boxes = [makeBox(points)];
   while (boxes.length < count) {
     let pick = -1, chosen = null;
-    boxes.forEach((box, k) => {
-      if (box.length < 2) return;
-      const s = spread(box);
+    for (let k = 0; k < boxes.length; k++) {
+      const s = boxes[k].split;
+      if (!s) continue;
       if (!chosen || s.variance > chosen.variance) { chosen = s; pick = k; }
-    });
+    }
     if (pick < 0 || !(chosen.variance > 0)) break;
-    const low = boxes[pick].filter(p => p[chosen.axis] <= chosen.mean), high = boxes[pick].filter(p => p[chosen.axis] > chosen.mean);
+    const low = [], high = [], axis = chosen.axis, cut = chosen.mean;
+    for (const p of boxes[pick].list) { if (p[axis] <= cut) low.push(p); else high.push(p); }
     if (low.length === 0 || high.length === 0) break;
-    boxes.splice(pick, 1, low, high);
+    boxes.splice(pick, 1, makeBox(low), makeBox(high));
   }
   const mean = box => { let r = 0, g = 0, b = 0, n = 0; for (const p of box) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; n += p[3]; } return [r / n, g / n, b / n]; };
-  let palette = boxes.map(mean);
+  let palette = boxes.map(b => mean(b.list));
   for (let round = 0; round < 4; round++) {
     const groups = palette.map(() => []);
     for (const p of points) groups[labNearest(p[0], p[1], p[2], palette)].push(p);
@@ -237,30 +263,32 @@ function labNearest(r, g, b, palette) {
 }
 
 /**
- * 실험 탭 결과 한 장: 줄이기(평균/투표) → 외곽선 틈 메우기 → 팔레트 색으로 바꾸기. 메이플 램프는 maple.js가 색까지 정한다.
- * options: { wanted: 원본 몇 픽셀을 한 칸으로, method, protect, repair, palette: 커스텀 색 [[r,g,b]…] 또는 null(자동), count, maple: 메이플 램프 설정 }
+ * 실험 탭 결과 한 장: (선택 질감 정리) → 줄이기(평균/투표/PixelOE/격자 정렬) → 외곽선 틈 메우기 → 팔레트 색·디더링 → 계단·유채색 윤곽선.
+ * 메이플 램프는 maple.js가 색까지 정한다.
  */
 function labCompute(source, options) {
-  if (options.method === 'maple') return labMaple(source, options);
-  const voting = options.method === 'vote';
-  const small = voting ? labVote(source, options.wanted, options.protect) : labShrink(source, options.wanted);
-  const mended = voting && options.repair ? labRepairOutline(small) : 0;
+  const input = options.kuwahara && options.method !== 'snap' ? labKuwahara(source, 2) : source;
+  if (options.method === 'maple') return labMaple(input, options);
+  const method = options.method ?? 'average';
+  let small;
+  if (method === 'vote') small = labVote(input, options.wanted, options.protect);
+  else if (method === 'pixeloe') small = labPixelOE(input, options.wanted, options.oeStrength ?? 2);
+  else if (method === 'snap') small = labSnapGrid(input, options.wanted, Boolean(options.autoSize));
+  else small = labShrink(input, options.wanted);
+  const mended = (method === 'vote' || method === 'pixeloe') && options.repair ? labRepairOutline(small) : 0;
   const palette = options.palette?.length ? options.palette : labAutoPalette(small, options.count);
-  const used = labQuantize(small, palette);
-  return { w: small.w, h: small.h, bytes: small.bytes, scale: small.scale, kept: small.kept ?? 0, mended, used };
+  const used = labQuantizeDither(small, palette, options.dither ?? 'none');
+  const cleaned = options.cleanJaggies ? labCleanDoubles(small) : 0;
+  const tinted = options.selOut ? labSelOut(small) : 0;
+  return {
+    w: small.w, h: small.h, bytes: small.bytes, scale: small.scale,
+    kept: small.kept ?? 0, mended, used, cleaned, tinted,
+    detected: Boolean(small.detected), gridW: small.gridW ?? 0, gridH: small.gridH ?? 0,
+  };
 }
 
 function labQuantize(small, palette) {
-  const px = small.bytes, cache = new Map(), used = new Set();
-  for (let i = 0; i < px.length; i += 4) {
-    if (px[i + 3] === 0) continue;
-    const key = (px[i] << 16) | (px[i + 1] << 8) | px[i + 2];
-    let k = cache.get(key);
-    if (k === undefined) cache.set(key, k = labNearest(px[i], px[i + 1], px[i + 2], palette));
-    px[i] = palette[k][0]; px[i + 1] = palette[k][1]; px[i + 2] = palette[k][2];
-    used.add(k);
-  }
-  return used.size;
+  return labQuantizeDither(small, palette, 'none');
 }
 
 /** 메이플 램프: 평균 방식과 같은 칸 수로 maple.js에 맡긴다(팔레트는 쓰지 않음). */

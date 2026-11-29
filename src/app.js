@@ -26,6 +26,8 @@ const store = {
   set(key, value) { try { localStorage.setItem('dotmaker.' + key, JSON.stringify(value)); } catch { /* 저장 못 해도 동작에는 지장 없음 */ } },
 };
 
+const ZOOM_STEPS = ['fit', 1, 2, 4, 8, 16];
+
 // 마지막에 쓰던 도트화 설정과 결과 크기를 다음에도 쓴다(없어진 항목·형식이 다른 값은 기본값으로).
 function savedSettings() {
   const base = defaultSettings(), saved = store.get('settings', {}) ?? {};
@@ -41,7 +43,7 @@ function savedSettings() {
 function savedView() {
   const v = store.get('view', {}) ?? {};
   return {
-    zoom: ['fit', 1, 2, 4, 8].includes(v.zoom) ? v.zoom : 'fit',
+    zoom: ZOOM_STEPS.includes(v.zoom) ? v.zoom : 'fit',
     grid: v.grid === true,
     bg: ['checker', 'white', 'black'].includes(v.bg) ? v.bg : 'checker',
   };
@@ -51,12 +53,15 @@ function savedNumber(key, fallback, min, max, step) {
   const v = store.get(key, fallback);
   return Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v / step) * step)) : fallback;
 }
-const savedSize = () => String(isSize(store.get('size', null)) ? store.get('size', null) : SETTINGS.size.initial);
+const savedSize = (key = 'size') => String(isSize(store.get(key, null)) ? store.get(key, null) : SETTINGS.size.initial);
+const initialLink = store.get('linkSize', true) !== false;
+const initialW = savedSize('size');
 
 const state = {
   stage: 'dot',
-  width: savedSize(),
-  height: savedSize(),
+  width: initialW,
+  height: initialLink ? initialW : savedSize('height'),
+  linkSize: initialLink, // 정사각형 고정(끄면 가로·세로 따로 입력)
   settings: savedSettings(),
   compare: false,   // 결과 자리에 원본을 같은 위치·크기로 보여 준다
   view: savedView(),  // 미리보기 확대·격자·배경
@@ -93,6 +98,8 @@ const state = {
   },
 };
 const $ = id => document.getElementById(id);
+let spaceHeld = false;
+let spaceCompareBackup = false;
 
 // ───────────── 작업자와 일 순서
 // 일은 하나씩 보낸다. 기다리는 일 중 새 일이 덮어쓰는 것(같은 종류의 다시 그리기 등)은 버려서 마지막 설정만 계산한다.
@@ -116,7 +123,7 @@ const engine = (() => {
     state.busy = running.label;
     state.error = null;
     update();
-    worker.postMessage({ id: running.id, type: running.type, ...running.payload });
+    worker.postMessage({ id: running.id, type: running.type, ...running.payload }, running.transfer ?? []);
     arm();
   };
   const done = () => { clearTimeout(timer); running = null; if (waiting.length === 0) state.busy = null; pump(); update(); };
@@ -158,6 +165,7 @@ const engine = (() => {
     done();
   };
   const startWorker = () => {
+    if (typeof labSentSourceId !== 'undefined') labSentSourceId = 0;
     const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
     try {
       worker = new Worker(url);
@@ -187,12 +195,12 @@ const engine = (() => {
   };
   startWorker();
   return {
-    submit(type, payload, label, apply, fail) { enqueue({ type, payload, label, apply, fail }); },
+    submit(type, payload, label, apply, fail, transfer) { enqueue({ type, payload, label, apply, fail, transfer }); },
     /** 작업자를 다시 띄운 뒤 그림을 다시 여는 일(이 일이 성공해도 연달아 죽은 횟수를 지우지 않는다). */
     recover(payload, label, apply) { enqueue({ type: 'open', payload, label, apply, recovery: true }); },
     /** 결과를 기다릴 수 있는 요청(실패하면 오류 문구로 거부) */
-    request(type, payload, label) {
-      return new Promise((resolve, reject) => this.submit(type, payload, label, resolve, message => reject(new Error(message))));
+    request(type, payload, label, transfer) {
+      return new Promise((resolve, reject) => this.submit(type, payload, label, resolve, message => reject(new Error(message)), transfer));
     },
     /** 저장된 AI 파일을 지울 때 작업자가 메모리에 올린 AI 세션도 놓게 한다. */
     clearAI() { worker?.postMessage({ type: 'clearAI' }); },
@@ -228,7 +236,11 @@ async function decode(file) {
     data[i + 2] = Math.floor((straight[i + 2] * a + 127) / 255);
     data[i + 3] = a;
   }
-  return limitSize({ w, h, data });
+  const limited = limitSize({ w, h, data });
+  // 축소되지 않았으면 이미 얻은 straight RGBA를 그대로 재사용해 불필요한 역변환·복사를 없앤다.
+  return limited.data === data
+    ? { w, h, data, straight }
+    : { ...limited, straight: Raster.fromPremultiplied(limited.data, limited.w, limited.h).straightBytes() };
 }
 
 // 그림마다 한 번만 바이트를 캔버스에 올려 두고, 다시 그릴 때는 그 캔버스를 복사한다(화면을 다시 그릴 때마다 바이트를 복사하지 않게).
@@ -309,7 +321,10 @@ function dimensions() {
 }
 
 let submittedSettings = null;
-const applyProduct = data => { state.product = { reduced: data.reduced, dotted: data.dotted, status: data.status }; };
+const applyProduct = data => {
+  retouchReset('dot');
+  state.product = { reduced: data.reduced, dotted: data.dotted, status: data.status };
+};
 
 // 새 버전 알림: 깃허브의 최신 릴리스가 지금 버전보다 높으면 위쪽에 받기 링크를 보여 준다(실패하면 조용히 넘어감).
 // 프로그램이 스스로 업데이트할 수 있으면(윈도우 설치판·리눅스 AppImage) 켤 때 프로그램 본체가 확인하고 물으므로,
@@ -336,9 +351,10 @@ async function checkUpdate() {
 function applyOpened(data, original, name) {
   applyProduct(data);
   state.jevApplied = false;
-  state.original = { w: original.w, h: original.h, bytes: Raster.fromPremultiplied(original.data, original.w, original.h).straightBytes() };
+  state.original = { w: original.w, h: original.h, bytes: original.straight ?? Raster.fromPremultiplied(original.data, original.w, original.h).straightBytes() };
   state.fileName = name;
   state.cloud.result = null;
+  retouchReset('repair');
   labReset();
   state.aligned = null;
   state.compare = false;
@@ -428,7 +444,7 @@ async function open(file, whole = false) {
   }
   const settings = { ...state.settings };
   submittedSettings = settings;
-  const payload = { original, w: size[0], h: size[1], settings, whole };
+  const payload = { original: { w: original.w, h: original.h, data: original.data }, w: size[0], h: size[1], settings, whole };
   engine.submit('open', payload, whole ? '그림 전체를 그대로 변환 중' : '원본에서 캐릭터 분리 중',
     data => { applyOpened(data, original, file.name); syncAfterOpen(payload); },
     // 캐릭터 분리에 실패하면 그냥 끝내지 않고, 분리 없이 그대로 변환할지 고르게 한다.
@@ -473,7 +489,8 @@ function redot() {
   });
 }
 
-function result(stage = state.stage) {
+/** 직접 손보기 전의 기본 변환 결과. */
+function rawResult(stage = state.stage) {
   if (stage === 'lab') return state.lab.result;
   if (stage === 'lab2') return state.lab2.results[state.lab2.mode]?.picture ?? null;
   if (stage === 'repair' && !state.product) return state.cloud.result?.final ?? null;
@@ -484,21 +501,27 @@ function result(stage = state.stage) {
   return null;
 }
 
+/** 현재 탭의 최종 결과(직접 손보기 수정본이 있으면 반영). */
+function result(stage = state.stage) {
+  return retouchResult(stage, rawResult(stage));
+}
+
 // ───────────── AI 보정(클라우드)
 /** PixelLab 다듬기: 지금 도트화 결과를 크기 그대로 보내 정리받는다. */
 async function runCorrect() {
   if (state.busy) return;
-  const before = state.cloud.input?.picture ?? state.product.dotted, strength = state.cloud.fix;
+  const before = state.cloud.input?.picture ?? result('dot'), strength = state.cloud.fix;
   if (before.w * before.h > 1024 * 1024) { state.error = 'PixelLab 다듬기는 1024×1024 넓이까지입니다. 더 작은 도트 그림을 넣어 주세요.'; update(); return; }
   if (!confirm(`${state.cloud.input ? `넣은 그림 '${state.cloud.input.name}'` : '지금 도트화 결과'}(${before.w}×${before.h})를 PixelLab(api.pixellab.ai)로 보내 다듬기를 합니다.\n요금: PixelLab이 정하며 결과에 표시됩니다 (내 API 키 계정에 청구)\n\n계속할까요?`)) return;
   state.cloud.result = null;
+  retouchReset('repair');
   state.operation = `PixelLab이 다듬는 중 (강도 ${strength.toFixed(2)})`;
   state.error = null;
   update();
   try {
     const corrected = await cloudCorrect(await cloudKey.get('pixellab'), before, strength);
     const image = await decode(corrected.blob);
-    const final = { w: image.w, h: image.h, bytes: Raster.fromPremultiplied(image.data, image.w, image.h).straightBytes() };
+    const final = { w: image.w, h: image.h, bytes: image.straight };
     const cost = corrected.cost !== null && corrected.cost !== undefined ? ` · 이번 요금 $${Number(corrected.cost).toFixed(4)}` : '';
     state.cloud.result = { ai: before, final, pixel: true, corrected: true, status: `PixelLab 다듬기 · 강도 ${strength.toFixed(2)} · ${final.w}×${final.h}${cost}` };
   } catch (error) {
@@ -525,6 +548,7 @@ async function runCloud() {
   if (!size) return;
   if (!confirm(`${input ? `넣은 그림 '${input.name}'` : '캐릭터 그림'}을(를) ${info.name}(${info.host})로 보내 AI 보정을 합니다.\n요금: ${info.price} (내 API 키 계정에 청구)\n\n계속할까요?`)) return;
   state.cloud.result = null;
+  retouchReset('repair');
   state.operation = 'AI 보정 준비 중';
   state.error = null;
   update();
@@ -534,10 +558,11 @@ async function runCloud() {
     state.error = null;
     update();
     const painted = await cloudPaint(id, await cloudKey.get(id), subject, size, state.cloud);
-    const image = await decode(painted.blob);
-    const ai = { w: image.w, h: image.h, bytes: Raster.fromPremultiplied(image.data, image.w, image.h).straightBytes() };
+    const decoded = await decode(painted.blob);
+    const ai = { w: decoded.w, h: decoded.h, bytes: decoded.straight };
+    const image = { w: decoded.w, h: decoded.h, data: decoded.data };
     const done = await engine.request('cloud', { image, w: size[0], h: size[1], settings: { ...state.settings }, pixel: painted.pixel },
-      painted.pixel ? 'AI 도트 그림 배경 지우는 중' : 'AI 그림을 도트화하는 중');
+      painted.pixel ? 'AI 도트 그림 배경 지우는 중' : 'AI 그림을 도트화하는 중', [image.data.buffer]);
     const cost = painted.cost !== null && painted.cost !== undefined ? ` · 이번 요금 $${Number(painted.cost).toFixed(4)}` : '';
     state.cloud.result = { ai, final: done.final, pixel: painted.pixel, status: `${info.name}${id === 'openai' ? ` ${state.cloud.model === 'flare' ? 'Flare' : 'Sunburst'} · 품질 ${{ low: '낮음', medium: '보통', high: '높음' }[state.cloud.quality]}` : ''} · ${done.status}${cost}` };
   } catch (error) {
@@ -545,6 +570,14 @@ async function runCloud() {
   }
   state.operation = null;
   update();
+}
+
+/** 현재 탭이 다루는 원본 파일 이름(실험·실험실 2·AI 보정 탭에 따로 넣은 그림이 있으면 그 이름). */
+function activeFileName(stage = state.stage) {
+  if (stage === 'lab') return state.lab.input?.name ?? state.fileName;
+  if (stage === 'lab2') return state.lab2.input?.name ?? state.fileName;
+  if (stage === 'repair') return state.cloud.input?.name ?? state.fileName;
+  return state.fileName;
 }
 
 function outputName(fileName, stage, picture, scale) {
@@ -594,16 +627,16 @@ async function loadAligned() {
 
 function toggleCompare() {
   state.compare = !state.compare;
+  if (state.compare && retouch.active) retouch.active = false;
   update();
-  if (state.compare) loadAligned();
+  if (state.compare && state.stage === 'dot') loadAligned();
 }
 
 async function save() {
   const picture = result();
   if (!picture || state.busy) return;
   const scale = state.exportScale;
-  const input = state.stage === 'lab' ? state.lab.input : state.stage === 'lab2' ? state.lab2.input : state.stage === 'repair' ? state.cloud.input : null;
-  const name = outputName(input?.name ?? state.fileName, state.stage, picture, scale);
+  const name = outputName(activeFileName(), state.stage, picture, scale);
   const nativeSave = Boolean(desktop?.saveResultPNG);
   if (nativeSave) {
     state.notice = state.error = null;
@@ -635,12 +668,34 @@ function setSetting(key, value) {
   redot();
 }
 
+function resetDotSettings() {
+  if (state.operation) return;
+  rememberSettings('dot');
+  state.settings = defaultSettings();
+  state.width = state.height = String(SETTINGS.size.initial);
+  state.linkSize = true;
+  store.set('settings', state.settings);
+  store.set('size', SETTINGS.size.initial);
+  store.set('height', SETTINGS.size.initial);
+  store.set('linkSize', true);
+  state.aligned = null;
+  state.jevApplied = false;
+  state.notice = '도트화 설정을 기본값으로 되돌렸습니다.';
+  update();
+  if (state.product) {
+    if (state.product.dotted.w !== SETTINGS.size.initial || state.product.dotted.h !== SETTINGS.size.initial) resize();
+    else redot();
+  }
+}
+
 // ───────────── 되돌리기(설정 히스토리)
-// 도트화·실험 탭의 설정 변경을 탭마다 기억해 Ctrl/⌘+Z로 되돌리고 Ctrl/⌘+Shift+Z로 다시 한다.
+// 도트화·실험 탭의 설정 변경(도트화 결과 크기 포함)을 탭마다 기억해 Ctrl/⌘+Z로 되돌리고 Ctrl/⌘+Shift+Z 또는 Ctrl+Y로 다시 한다.
 const settingsHistory = { dot: { undo: [], redo: [] }, lab: { undo: [], redo: [] } };
 const HISTORY_LIMIT = 100;
 
-const settingsOf = tab => (tab === 'dot' ? { settings: { ...state.settings }, width: state.width, height: state.height } : Object.fromEntries(LAB_KEYS.map(k => [k, state.lab[k]])));
+const settingsOf = tab => (tab === 'dot'
+  ? { settings: { ...state.settings }, width: state.width, height: state.height, linkSize: state.linkSize }
+  : Object.fromEntries(LAB_KEYS.map(k => [k, state.lab[k]])));
 
 /** 설정을 바꾸기 직전에 부른다. 새로 바꾸면 '다시 하기'할 것은 버린다. */
 function rememberSettings(tab) {
@@ -652,13 +707,17 @@ function rememberSettings(tab) {
 
 function restoreSettings(tab, saved) {
   if (tab === 'dot') {
-    const { settings, width, height } = saved;
+    const { settings, width, height, linkSize = true } = saved;
     const changedSize = width !== state.width || height !== state.height;
     state.settings = settings;
     state.width = width;
     state.height = height;
+    state.linkSize = linkSize;
     store.set('settings', settings);
     store.set('size', Number(width));
+    store.set('height', Number(height));
+    store.set('linkSize', linkSize);
+    if (changedSize) state.aligned = null;
     state.notice = null;
     state.jevApplied = false;
     update();
@@ -755,23 +814,26 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
-function preview(title, picture, pixelated, action = null) {
-  const head = el('header', {}, el('h3', { textContent: title }), action,
-    picture && el('span', { className: 'size', textContent: `${picture.w} × ${picture.h} px` }));
+function preview(title, picture, pixelated, action = null, opts = {}) {
+  const sizeText = opts.sizeText ?? (picture ? `${picture.w} × ${picture.h} px` : '');
+  const head = el('header', {}, el('h3', { textContent: title }), ...(Array.isArray(action) ? action : [action]),
+    picture && el('span', { className: 'size', textContent: sizeText }));
   const frame = el('div', { className: 'frame' });
   frame.dataset.bg = state.view.bg;
   if (picture) {
     const canvas = toCanvas(picture);
-    canvas.className = pixelated ? 'pixelated' : '';
+    canvas.className = opts.smooth ? 'smooth' : (pixelated ? 'pixelated' : '');
     canvas.setAttribute('role', 'img');
     canvas.setAttribute('aria-label', title);
-    if (pixelated) pixelFrame(frame, canvas, picture);
+    if (pixelated || opts.displaySize) pixelFrame(frame, canvas, opts.displaySize ?? picture, opts);
     else frame.append(canvas);
+    if (opts.retouchBase) retouchAttach(canvas, state.stage, opts.retouchBase);
   }
   return el('section', { className: 'preview' }, head, frame);
 }
 
 // 미리보기 칸 크기 감시는 하나만 두고 칸마다 다시 맞출 함수를 붙인다. 화면에서 빠진 칸은 감시를 끊는다.
+let activePixelLayouts = [];
 const frameLayouts = new WeakMap();
 const frameObserver = new ResizeObserver(entries => {
   for (const { target } of entries) {
@@ -780,8 +842,8 @@ const frameObserver = new ResizeObserver(entries => {
   }
 });
 
-/** 도트 그림 미리보기: 확대(맞춤은 3배 이상이면 칸이 고르게 정수배로)·픽셀 격자. 격자는 한 칸이 4px 이상일 때만 보인다. */
-function pixelFrame(frame, canvas, picture) {
+/** 도트 그림 미리보기: 확대(맞춤은 3배 이상이면 칸이 고르게 정수배로)·픽셀 격자·Ctrl+휠 확대·드래그 이동. */
+function pixelFrame(frame, canvas, display, opts = {}) {
   const wrap = el('div', { className: 'pixwrap' }, canvas);
   frame.classList.add('pix');
   frame.append(wrap);
@@ -789,27 +851,96 @@ function pixelFrame(frame, canvas, picture) {
     if (!frame.isConnected) return;
     let k = state.view.zoom;
     if (k === 'fit') {
-      const fit = Math.min((frame.clientWidth - 30) / picture.w, (frame.clientHeight - 30) / picture.h);
+      const fit = Math.min((frame.clientWidth - 30) / display.w, (frame.clientHeight - 30) / display.h);
       // 3배 이상 키울 수 있으면 정수배로(칸이 고르게), 그보다 작으면 칸을 가득 채운다(너무 작아지지 않게).
       k = fit >= 3 ? Math.floor(fit) : Math.max(fit, 0.05);
     }
-    wrap.style.width = `${picture.w * k}px`;
-    wrap.style.height = `${picture.h * k}px`;
+    wrap.style.width = `${display.w * k}px`;
+    wrap.style.height = `${display.h * k}px`;
     wrap.style.setProperty('--cell', `${k}px`);
     wrap.classList.toggle('grid', state.view.grid && k >= 4);
+    const canPan = frame.scrollWidth > frame.clientWidth + 1 || frame.scrollHeight > frame.clientHeight + 1;
+    frame.classList.toggle('pannable', canPan && !opts.retouchBase);
   };
+  activePixelLayouts.push(layout);
   frameLayouts.set(frame, layout);
   frameObserver.observe(frame);
+
+  // Ctrl/⌘ + 휠로 확대/축소 (제자리 갱신)
+  frame.addEventListener('wheel', event => {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    stepZoom(event.deltaY < 0 ? 1 : -1);
+  }, { passive: false });
+
+  // 드래그 패닝: 평소엔 왼쪽 드래그, 직접 손보기 중에는 가운데/오른쪽 버튼 또는 Space+왼쪽 드래그
+  let pan = null;
+  frame.addEventListener('pointerdown', event => {
+    const canStart = opts.retouchBase
+      ? (event.button === 1 || event.button === 2 || (event.button === 0 && spaceHeld))
+      : (event.button === 0 || event.button === 1);
+    if (!canStart) return;
+    if (frame.scrollWidth <= frame.clientWidth + 1 && frame.scrollHeight <= frame.clientHeight + 1) return;
+    event.preventDefault();
+    pan = { x: event.clientX, y: event.clientY, left: frame.scrollLeft, top: frame.scrollTop };
+    frame.classList.add('panning');
+    frame.setPointerCapture?.(event.pointerId);
+  });
+  frame.addEventListener('pointermove', event => {
+    if (!pan) return;
+    frame.scrollLeft = pan.left - (event.clientX - pan.x);
+    frame.scrollTop = pan.top - (event.clientY - pan.y);
+  });
+  const endPan = () => {
+    if (!pan) return;
+    pan = null;
+    frame.classList.remove('panning');
+  };
+  frame.addEventListener('pointerup', endPan);
+  frame.addEventListener('pointercancel', endPan);
+  if (opts.retouchBase) frame.addEventListener('contextmenu', event => event.preventDefault());
+}
+
+/** 보기 설정(확대·격자·배경)을 DOM/캔버스를 재생성하지 않고 제자리에서 즉시 반영한다. */
+function applyViewInPlace() {
+  const v = state.view;
+  for (const frame of document.querySelectorAll('.frame')) frame.dataset.bg = v.bg;
+  for (const layout of activePixelLayouts) layout();
+  const bar = document.querySelector('.view-bar');
+  if (!bar) return;
+  for (const b of bar.querySelectorAll('[data-zoom]')) b.setAttribute('aria-checked', String(b.dataset.zoom === String(v.zoom)));
+  const gridCb = bar.querySelector('input[type=checkbox]');
+  if (gridCb) gridCb.checked = v.grid;
+  for (const b of bar.querySelectorAll('[data-bg]')) b.setAttribute('aria-checked', String(b.dataset.bg === v.bg));
+}
+
+function setView(key, value) {
+  state.view[key] = value;
+  store.set('view', state.view);
+  applyViewInPlace();
+}
+
+function stepZoom(dir) {
+  const idx = ZOOM_STEPS.indexOf(state.view.zoom);
+  const next = Math.min(ZOOM_STEPS.length - 1, Math.max(0, (idx < 0 ? 0 : idx) + dir));
+  if (ZOOM_STEPS[next] !== state.view.zoom) setView('zoom', ZOOM_STEPS[next]);
 }
 
 /** 미리보기 위 '보기' 줄: 확대, 격자, 배경. 고른 값은 다음에 켤 때도 그대로. */
 function viewBar() {
-  const v = state.view, set = (key, value) => { v[key] = value; store.set('view', v); update(); };
-  return row(el('span', { className: 'view-label', textContent: '보기' }),
-    segmented([['fit', '맞춤'], [1, '1×'], [2, '2×'], [4, '4×'], [8, '8×']], v.zoom, z => set('zoom', z), false, '확대'),
-    toggle('격자', v.grid, g => set('grid', g), false, '도트 칸마다 선을 그어 보여 줍니다(한 칸이 4px 이상으로 보일 때). 저장되는 그림에는 들어가지 않습니다.'),
-    labelled('배경', segmented([['checker', '체커'], ['white', '흰색'], ['black', '검정']], v.bg, b => set('bg', b), false, '배경')),
-    tip('맞춤은 칸에 맞게 키웁니다(3배 이상이면 칸이 고르게 정수배로). 1×~8×에서 그림이 칸보다 크면 스크롤해서 봅니다. 보기 설정은 저장되는 그림에 영향을 주지 않습니다.'));
+  const v = state.view;
+  const zoomGroup = segmented(ZOOM_STEPS.map(z => [z, z === 'fit' ? '맞춤' : `${z}×`]), v.zoom, z => setView('zoom', z), false, '확대');
+  [...zoomGroup.children].forEach((b, i) => { b.dataset.zoom = String(ZOOM_STEPS[i]); });
+  const bgOpts = [['checker', '체커'], ['white', '흰색'], ['black', '검정']];
+  const bgGroup = segmented(bgOpts, v.bg, b => setView('bg', b), false, '배경');
+  [...bgGroup.children].forEach((b, i) => { b.dataset.bg = bgOpts[i][0]; });
+  const bar = row(el('span', { className: 'view-label', textContent: '보기' }),
+    zoomGroup,
+    toggle('격자 (G)', v.grid, g => setView('grid', g), false, '도트 칸마다 선을 그어 보여 줍니다(한 칸이 4px 이상으로 보일 때). 저장되는 그림에는 들어가지 않습니다.'),
+    labelled('배경', bgGroup),
+    tip('Ctrl+휠 또는 +/−로 확대하고, 확대된 화면은 드래그로 이동할 수 있습니다. Space를 꾹 누르면 원본과 바로 비교합니다.'));
+  bar.classList.add('view-bar');
+  return bar;
 }
 
 /** ⓘ: 마우스를 올리면(또는 Tab으로 가면) 자세한 설명을 보여 준다. */
@@ -863,53 +994,112 @@ function isSize(v) {
   return Number.isInteger(v) && v >= min && v <= max && (v - min) % step === 0;
 }
 
-/** 드롭다운에 보여 줄 크기 목록(settings.js의 listStep 간격). */
+/** 드롭다운에 보여 줄 크기 목록(표준 스프라이트 크기 + listStep 간격). */
 function sizeChoices() {
-  const { min, max, listStep } = SETTINGS.size, choices = [];
-  for (let v = min; v <= max; v += listStep) choices.push(v);
-  return choices;
+  const { min, max, listStep, presets = [] } = SETTINGS.size;
+  const set = new Set(presets.filter(v => v >= min && v <= max));
+  for (let v = Math.max(min, 50); v <= max; v += listStep) set.add(v);
+  set.add(min);
+  set.add(max);
+  return [...set].sort((a, b) => a - b);
 }
 
-/** 결과 크기(정사각형, 범위·간격은 settings.js). 드롭다운으로 10px 단위로 고르거나, 옆 칸에 숫자를 직접 넣고 Enter(1px 단위).
- *  어느 쪽으로 바꿔도 바로 다시 그린다. 도트화·AI 보정 탭이 같은 크기를 쓴다. */
+/** 결과 크기(정사각형 또는 가로×세로 따로, 범위·간격은 settings.js). 프리셋 칩·드롭다운·직접 입력(1px 단위) 지원. */
 function sizeControl(off = false) {
-  const { min, max, step } = SETTINGS.size, current = Number(state.width), disabled = off || Boolean(state.busy);
+  const { min, max, step, presets = [] } = SETTINGS.size;
+  const curW = Number(state.width), curH = Number(state.height), disabled = off || Boolean(state.busy);
   const choices = sizeChoices();
-  const apply = wanted => {
-    if (!Number.isFinite(wanted)) { input.value = state.width; return; }
-    const size = Math.min(max, Math.max(min, min + Math.round((wanted - min) / step) * step));
-    input.value = String(size);
-    syncList(size);
-    up.disabled = disabled || size >= max;
-    down.disabled = disabled || size <= min;
-    if (String(size) === state.width || state.busy) return;
+  const clamp = wanted => Math.min(max, Math.max(min, min + Math.round((wanted - min) / step) * step));
+  const commitSize = (nw, nh) => {
+    const sw = String(nw), sh = String(nh);
+    if ((sw === state.width && sh === state.height) || state.busy) return;
     rememberSettings('dot');
-    state.width = state.height = String(size); store.set('size', size); state.notice = null; resize();
+    state.width = sw; state.height = sh;
+    store.set('size', nw); store.set('height', nh);
+    state.notice = null;
+    update();
+    resize();
   };
-  // 그림이 없으면 화면을 다시 그리지 않으므로, 드롭다운 표시는 여기서 바로 맞춘다.
+  const applyW = wanted => {
+    if (!Number.isFinite(wanted)) { wInput.value = state.width; return; }
+    const v = clamp(wanted);
+    wInput.value = String(v);
+    commitSize(v, state.linkSize ? v : curH);
+  };
+  const applyH = wanted => {
+    if (!Number.isFinite(wanted)) { hInput.value = state.height; return; }
+    const v = clamp(wanted);
+    hInput.value = String(v);
+    commitSize(curW, v);
+  };
+  const square = state.linkSize && curW === curH;
   const custom = v => el('option', { className: 'custom', value: String(v), textContent: `직접 입력 (${v}×${v})` });
-  const syncList = v => {
-    select.querySelector('option.custom')?.remove();
-    if (!choices.includes(v)) select.prepend(custom(v));
-    select.value = String(v);
-  };
-  // 목록에 없는 크기(직접 넣은 값)면 맨 위에 그 크기를 '직접 입력'으로 보여 준다.
-  const select = el('select', { disabled, onchange: event => apply(Number(event.target.value)) },
-    ...(choices.includes(current) ? [] : [Object.assign(custom(current), { selected: true })]),
-    ...choices.map(v => el('option', { value: String(v), textContent: `${v}×${v}`, selected: v === current })));
+  const select = el('select', { disabled, onchange: event => {
+    const v = clamp(Number(event.target.value));
+    if (!state.linkSize) { state.linkSize = true; store.set('linkSize', true); }
+    commitSize(v, v);
+  } },
+    ...(square && !choices.includes(curW) ? [Object.assign(custom(curW), { selected: true })] : []),
+    ...(!square ? [el('option', { className: 'custom', value: String(curW), textContent: `직사각형 (${curW}×${curH})`, selected: true })] : []),
+    ...choices.map(v => el('option', { value: String(v), textContent: `${v}×${v}`, selected: square && v === curW })));
   select.setAttribute('aria-label', '결과 크기 목록');
-  const input = el('input', { type: 'number', min, max, step, value: String(current), disabled,
-    onchange: () => apply(input.value === '' ? NaN : Number(input.value)) });
-  input.onkeydown = event => { if (event.key === 'Enter') input.blur(); };
-  input.setAttribute('aria-label', '결과 크기 직접 입력(가로·세로 px)');
-  input.title = `${min} ~ ${max} 사이 숫자를 넣고 Enter. 키보드 ↑↓로 ${step}씩 바꿀 수 있습니다. 가로·세로가 같은 정사각형입니다.`;
-  // 마우스로 1px씩 올리고 내리는 화살표(입력 칸 오른쪽에 위·아래로)
-  const up = el('button', { type: 'button', textContent: '▲', disabled: disabled || current >= max, onclick: () => apply(Number(state.width) + step) });
-  const down = el('button', { type: 'button', textContent: '▼', disabled: disabled || current <= min, onclick: () => apply(Number(state.width) - step) });
+
+  const wInput = el('input', { type: 'number', min, max, step, value: String(curW), disabled,
+    onchange: () => applyW(wInput.value === '' ? NaN : Number(wInput.value)) });
+  wInput.onkeydown = event => { if (event.key === 'Enter') wInput.blur(); };
+  wInput.setAttribute('aria-label', state.linkSize ? '결과 크기 직접 입력(가로·세로 px)' : '결과 가로 크기(px)');
+  wInput.title = `${min} ~ ${max} 사이 숫자를 넣고 Enter.`;
+  const up = el('button', { type: 'button', textContent: '▲', disabled: disabled || curW >= max, onclick: () => applyW(Number(state.width) + step) });
+  const down = el('button', { type: 'button', textContent: '▼', disabled: disabled || curW <= min, onclick: () => applyW(Number(state.width) - step) });
   up.setAttribute('aria-label', '결과 크기 1 늘리기');
   down.setAttribute('aria-label', '결과 크기 1 줄이기');
-  return labelled('결과 크기', el('span', { className: 'size-input' }, select, el('span', { className: 'size-side', textContent: '직접' }), input,
-    el('span', { className: 'size-arrows' }, up, down)));
+
+  const hInput = !state.linkSize && el('input', { type: 'number', min, max, step, value: String(curH), disabled,
+    onchange: () => applyH(hInput.value === '' ? NaN : Number(hInput.value)) });
+  if (hInput) {
+    hInput.onkeydown = event => { if (event.key === 'Enter') hInput.blur(); };
+    hInput.setAttribute('aria-label', '결과 세로 크기(px)');
+    hInput.title = `세로 크기(${min} ~ ${max}px)`;
+  }
+
+  const linkBtn = el('button', {
+    type: 'button', className: 'size-link', disabled,
+    textContent: state.linkSize ? '정사각형' : '가로×세로',
+    title: state.linkSize ? '누르면 가로·세로 크기를 따로 입력할 수 있습니다.' : '누르면 정사각형(가로=세로)으로 맞춥니다.',
+    onclick: () => {
+      if (state.busy) return;
+      rememberSettings('dot');
+      state.linkSize = !state.linkSize;
+      store.set('linkSize', state.linkSize);
+      if (state.linkSize && state.height !== state.width) {
+        state.height = state.width;
+        store.set('height', Number(state.width));
+        update();
+        resize();
+      } else {
+        update();
+      }
+    },
+  });
+  linkBtn.setAttribute('aria-pressed', String(state.linkSize));
+
+  const chips = presets.length > 0 && el('span', { className: 'size-chips' },
+    ...presets.map(v => el('button', {
+      type: 'button', textContent: String(v), disabled,
+      className: square && curW === v ? 'active' : '',
+      title: `${v}×${v} 크기로 바로 변경`,
+      onclick: () => {
+        if (!state.linkSize) { state.linkSize = true; store.set('linkSize', true); }
+        commitSize(v, v);
+      },
+    })));
+
+  return labelled('결과 크기', el('span', { className: 'size-input' }, select,
+    wInput,
+    !state.linkSize && el('span', { className: 'size-side', textContent: '×' }),
+    hInput,
+    state.linkSize && el('span', { className: 'size-arrows' }, up, down),
+    linkBtn, chips));
 }
 
 function outlineStackControl(off) {
@@ -970,7 +1160,9 @@ function controls(stage) {
   if (stage === 'lab') return labControls();
   if (stage === 'lab2') return lab2Controls();
   const loaded = Boolean(state.product);
-  const sizeRow = row(sizeControl(), upscaleControl());
+  const sizeRow = row(sizeControl(), upscaleControl(), el('span', { className: 'spacer' }),
+    el('button', { type: 'button', textContent: '기본값으로', disabled: Boolean(state.operation),
+      title: '도트화 설정과 크기를 기본값으로 되돌립니다(Ctrl+Z로 취소 가능).', onclick: resetDotSettings }));
   if (stage === 'dot') {
     // 설정은 계산 중에도 바꿀 수 있다(마지막 설정으로 다시 계산).
     const s = state.settings, off = !loaded;
@@ -1027,7 +1219,7 @@ function keyRow(id) {
 
 async function loadPictureFile(file) {
   const image = await decode(file);
-  return { w: image.w, h: image.h, bytes: Raster.fromPremultiplied(image.data, image.w, image.h).straightBytes() };
+  return { w: image.w, h: image.h, bytes: image.straight };
 }
 function pickFile(stage) {
   if (state.busy) return;
@@ -1114,36 +1306,64 @@ function statusLine(stage) {
   return status;
 }
 
+function compareButton(showing) {
+  const btn = el('button', { type: 'button', className: 'compare', textContent: showing ? '결과 보기' : '원본 보기', onclick: toggleCompare,
+    title: '결과 자리에 원본을 같은 배율·위치로 보여 줍니다. Space 키를 꾹 눌러서도 비교할 수 있습니다.' });
+  btn.setAttribute('aria-pressed', String(Boolean(showing)));
+  return btn;
+}
+
 function screen(stage) {
   if (stage === 'help') return helpScreen();
   const guide = (stage === 'dot' && DOT_GUIDES[state.settings.method]) || STAGES[stage];
   const page = el('div', { className: stage === 'lab2' ? 'screen lab2' : 'screen' }, el('p', { className: 'muted guide' }, guide.instruction, guide.detail && tip(guide.detail)), controls(stage));
+  let retouchBase = null;
   if (stage === 'lab2') {
     const content = lab2Preview();
     if (content) page.append(content);
   } else if (stage === 'lab' && labSource()) {
-    page.append(el('div', { className: 'previews' }, preview('원본', labSource(), false), preview('결과', state.lab.result, true)));
+    const base = rawResult('lab'), shown = result('lab');
+    const labOrig = (state.lab.cutout && state.lab.cut?.picture) || labSource();
+    const showing = Boolean(state.compare && shown && labOrig);
+    const actions = shown ? [compareButton(showing), retouchToggleButton(base)] : [];
+    const after = showing
+      ? preview('원본 (같은 자리)', labOrig, false, actions, { displaySize: shown, smooth: true, sizeText: `${shown.w} × ${shown.h} px 자리` })
+      : preview('결과', shown, true, actions, { retouchBase: retouch.active ? base : null });
+    retouchBase = base;
+    page.append(el('div', { className: 'previews' }, preview('원본', labSource(), false), after));
   } else if (stage === 'repair' && (state.product || state.cloud.input)) {
     const r = state.cloud.result, input = state.cloud.input;
+    const base = rawResult('repair'), shown = result('repair');
+    const showing = Boolean(state.compare && shown && r?.ai);
+    const actions = shown ? [compareButton(showing), retouchToggleButton(base)] : [];
+    const after = showing
+      ? preview(r.corrected ? '다듬기 전 (같은 자리)' : 'AI 그림 (같은 자리)', r.ai, Boolean(r.pixel), actions, { displaySize: shown, smooth: !r.pixel, sizeText: `${shown.w} × ${shown.h} px 자리` })
+      : preview('결과', shown, true, actions, { retouchBase: retouch.active ? base : null });
+    retouchBase = base;
     page.append(el('div', { className: 'previews' },
       r ? preview(r.corrected ? '다듬기 전' : r.pixel ? 'AI 도트 그림' : 'AI가 그린 그림', r.ai, r.pixel)
         : preview(input ? `보낼 그림 · ${input.name}` : '보낼 그림 · 지금 도트화 결과', input ? input.picture : result('dot'), true),
-      preview('결과', r?.final ?? null, true)));
+      after));
   } else if (state.product && state.original) {
-    // 원본 보기: 결과 자리에 원본 캐릭터를 같은 위치·크기로 보여 줘, 눌러 가며 달라진 곳을 본다.
-    const showing = state.compare && state.aligned;
-    const compare = el('button', { type: 'button', className: 'compare', textContent: showing ? '결과 보기' : '원본 보기', onclick: toggleCompare,
-      title: '결과 자리에 원본을 같은 위치·크기로 보여 줍니다. 눌러 가며 달라진 곳을 비교하세요.' });
-    compare.setAttribute('aria-pressed', String(Boolean(showing)));
-    const after = showing ? preview('원본 (결과와 같은 자리)', state.aligned, false, compare) : preview('결과', result('dot'), true, compare);
-    if (showing) after.querySelector('.size').textContent = `${result('dot').w} × ${result('dot').h} px 자리`;
+    // 원본 보기: 결과 자리에 원본 캐릭터를 같은 위치·배율·격자로 보여 줘, 눌러 가며 달라진 곳을 본다.
+    const base = rawResult('dot'), shown = result('dot');
+    const showing = Boolean(state.compare && state.aligned);
+    const actions = [compareButton(showing), retouchToggleButton(base)];
+    const after = showing
+      ? preview('원본 (결과와 같은 자리)', state.aligned, false, actions, { displaySize: shown, smooth: true, sizeText: `${shown.w} × ${shown.h} px 자리` })
+      : preview('결과', shown, true, actions, { retouchBase: retouch.active ? base : null });
+    retouchBase = base;
     page.append(el('div', { className: 'previews' }, preview('원본', state.original, false), after));
   } else {
     page.append(el('button', { type: 'button', className: 'empty drop', onclick: () => $('file').click() },
       el('strong', { textContent: '캐릭터 이미지를 여기에 놓으십시오' }), el('span', { textContent: 'PNG, JPEG, WebP 등 이미지 파일 · 눌러서 고를 수도 있어요' })));
   }
   const previews = page.querySelector('.previews');
-  if (previews) previews.before(viewBar());
+  if (previews) {
+    previews.before(viewBar());
+    const rbar = retouchBar(stage, retouchBase);
+    if (rbar) previews.before(rbar);
+  }
   page.append(statusLine(stage));
   if (state.jev) page.append(jevSheet());
   return page;
@@ -1173,14 +1393,15 @@ function helpScreen() {
     section('시작하기', list([
       '<b>이미지 열기…</b>를 누르거나 이미지를 창에 끌어다 놓습니다. <kbd>Ctrl</kbd>+<kbd>O</kbd> · 캡처한 그림은 <kbd>Ctrl</kbd>+<kbd>V</kbd>로 바로 붙여넣을 수 있습니다(맥은 <kbd>⌘</kbd>).',
       '<b>여러 장 한꺼번에</b>: 이미지를 여러 장 고르거나 끌어다 놓으면, 저장할 폴더를 묻고 지금 설정·크기·저장 배율로 모두 도트화해 그 폴더에 저장합니다.',
-      `<b>결과 크기</b>: ${SETTINGS.size.min}×${SETTINGS.size.min} ~ ${SETTINGS.size.max}×${SETTINGS.size.max}의 정사각형입니다. 드롭다운에서 ${SETTINGS.size.listStep}px 단위로 고르거나, 옆 칸에 숫자를 직접 넣고 Enter를 누르면(${SETTINGS.size.step}px 단위) 바로 다시 그립니다. 배경은 자동으로 지우고 캐릭터를 캔버스에 맞춥니다.`,
+      `<b>결과 크기</b>: ${SETTINGS.size.min}×${SETTINGS.size.min} ~ ${SETTINGS.size.max}×${SETTINGS.size.max} 범위에서 표준 크기 칩·드롭다운·직접 입력(1px 단위)으로 고릅니다. <b>정사각형</b> 버튼을 누르면 가로×세로를 따로 입력할 수 있습니다. 배경은 자동으로 지우고 캐릭터를 캔버스에 맞춥니다.`,
       '<b>도트화</b> 탭: 설정을 바꾸면 바로 다시 계산합니다. 계산 중에도 설정을 바꿀 수 있고, 마지막 설정으로 결과가 나옵니다.',
       '<b>PNG 저장</b>: 지금 탭의 결과를 저장합니다. <kbd>Ctrl</kbd>+<kbd>S</kbd> · 저장 배율(1·2·4·8배)은 번짐 없이 키웁니다.',
       ...(desktop?.saveResultPNG ? ['<b>저장 위치 지정</b>: 켜면 PNG를 저장할 폴더와 파일명을 고릅니다. 다음 저장 창은 마지막으로 저장한 폴더에서 열립니다. 끄면 내 문서에 바로 저장합니다.'] : []),
       '<b>복사</b>: 지금 탭의 결과를 저장 배율대로 클립보드에 복사합니다. <kbd>Ctrl</kbd>+<kbd>C</kbd>',
-      '<b>되돌리기</b>: 도트화·실험 탭에서 설정을 바꾼 것을 하나씩 되돌립니다. <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기는 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd>(맥은 <kbd>⌘</kbd>). 글자 입력 칸에 커서가 있을 때는 그 칸의 글자를 되돌립니다.',
-      '<b>원본 보기</b>(결과 위 버튼): 결과 자리에 원본을 같은 위치·크기로 보여 줍니다. 눌러 가며 달라진 곳을 비교하세요.',
-      '<b>보기</b>(미리보기 위): 결과를 맞춤·1×~8×로 키워 보고, <b>격자</b>로 도트 칸을 확인하고, 배경을 체커·흰색·검정으로 바꿀 수 있습니다. 저장되는 그림에는 영향이 없습니다. 회색 안내 옆 ⓘ에 마우스를 올리면 자세한 설명이 나옵니다.',
+      '<b>되돌리기</b>: 도트화·실험 탭의 설정·크기 변경과 직접 손보기 작업을 되돌립니다. <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기는 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 또는 <kbd>Ctrl</kbd>+<kbd>Y</kbd>(맥은 <kbd>⌘</kbd>). 글자 입력 칸에 커서가 있을 때는 그 칸의 글자를 되돌립니다.',
+      '<b>직접 손보기</b>(결과 위 버튼): 변환 결과에서 눈·입·잔픽셀을 연필(<kbd>B</kbd>)·지우개(<kbd>E</kbd>)·스포이드(<kbd>I</kbd> / <kbd>Alt</kbd>+클릭)·채우기(<kbd>F</kbd>)·색 치환(<kbd>R</kbd>)·좌우 대칭(<kbd>M</kbd>)으로 바로 다듬습니다.',
+      '<b>원본 보기</b>(결과 위 버튼): 도트화·실험·AI 보정 탭 모두에서 결과 자리에 원본을 같은 배율·격자로 겹쳐 봅니다. <kbd>Space</kbd>를 꾹 누르고 있으면 잠시 원본을 비춰 봅니다.',
+      '<b>보기</b>(미리보기 위): 결과를 맞춤·1×~16×로 키워 보고(<kbd>Ctrl</kbd>+휠, <kbd>+</kbd>/<kbd>-</kbd>/<kbd>0</kbd>), 드래그로 화면을 이동하며, <kbd>G</kbd>로 <b>격자</b>를 켜고 끌 수 있습니다.',
       '결과 크기·도트화 방식·AI 업스케일·체크 항목·저장 배율은 <b>다음에 켤 때도 그대로</b>입니다.',
     ])),
     section('실험 탭 (베타)', list([
@@ -1188,7 +1409,8 @@ function helpScreen() {
       '<b>배경 지우기</b>(기본 켬): 캐릭터만 남기고 배경을 지운 뒤 도트로 바꿉니다. 끄면 <b>그림 전체를 배경째</b> 바꿉니다. 배경을 지우지 못하는 그림은 그림 전체를 바꿉니다.',
       '<b>도트 크기</b>: 원본 몇 픽셀을 한 칸으로 묶을지입니다. 결과는 원본 비율 그대로이고, 한 변이 250칸을 넘지 않게 맞춥니다.',
       `<b>결과 크기</b>: 긴 변 ${SETTINGS.size.min}~${SETTINGS.size.max}칸 중에서 고르면 원본 비율 그대로 그 크기에 맞춥니다(이때 도트 크기는 쓰지 않음). <b>도트 크기대로</b>로 두면 도트 크기를 씁니다.`,
-      '<b>줄이는 방식</b>: <b>평균</b>은 칸 안의 색을 섞습니다. <b>투표</b>는 칸마다 가장 넓은 색 영역을 고르고 그 영역의 원본 색으로 칠해, 경계가 탁해지지 않고 선이 또렷합니다. 작은 크기(50칸 안팎)에서 차이가 큽니다.',
+      '<b>줄이는 방식</b>: <b>평균</b>은 칸 안의 색을 섞습니다. <b>투표</b>는 칸마다 가장 넓은 색 영역을 고르고 그 영역의 원본 색으로 칠해, 경계가 탁해지지 않고 선이 또렷합니다. <b>PixelOE</b>는 축소 전에 대비가 큰 가는 선·하이라이트를 살짝 넓혀 32~64px 작은 크기에서도 디테일을 살립니다. <b>격자 정렬</b>은 AI 그림이나 어긋난 도트의 숨은 격자 간격을 자동 복원합니다.',
+      '<b>전처리·마무리</b>: <b>질감 정리</b>는 경계를 지킨 채 붓질·노이즈를 평탄화합니다. <b>디더링</b>(Bayer 2×2·4×4)은 적은 색수에서 계단 현상을 줄이고, <b>계단 정리</b>는 L자 겹픽셀을 지우며, <b>유채색 윤곽선</b>은 바깥 검은 선을 안쪽 색 계열로 입체감 있게 바꿉니다.',
       '<b>메이플 램프</b>: 비슷한 색을 재질로 묶고(재질 수 2~16), 재질마다 밝기 단계(음영 2~5단계)와 색 있는 윤곽선을 만듭니다. 게임 스킨처럼 명암과 색을 살릴 때 씁니다. <b>윤곽선</b>은 진한 잉크(한 가지 진한 고동색)·재질 색(재질마다 어두운 색)·없음 중에서 고르고, <b>휴 시프트</b>는 그림자를 보라·파랑 쪽으로 틀어 색감을 살리며, <b>재질 경계선</b>은 색이 크게 다른 재질 사이에 선을 긋습니다. 혼자 튀는 음영 점은 자동으로 정리합니다. 팔레트(색 뽑는 방식)는 쓰지 않습니다.',
       '<b>작은 디테일 지키기</b>(투표): 칸보다 가는 선과 눈 하이라이트가 사라지지 않게 합니다. <b>외곽선 틈 메우기</b>(투표): 배경을 지운 그림의 어두운 바깥 외곽선이 한 칸 끊긴 곳을 메웁니다.',
       '<b>자동 추출</b>: 그림에서 가장 가까운 8~256색을 골라 원본 색감을 유지합니다. <b>커스텀 팔레트</b>: 색 칸을 눌러 정한 색만 씁니다(기본은 옛 PC 느낌의 16색).',
@@ -1264,7 +1486,7 @@ function update() {
   if (state.stage === 'lab' && !state.lab.result && !state.operation) labRun();
   $('open').disabled = Boolean(state.busy);
   $('scale').disabled = Boolean(state.operation);
-  $('file-name').textContent = (state.stage === 'lab2' ? state.lab2.input?.name : state.fileName) ?? '';
+  $('file-name').textContent = activeFileName() ?? '';
   $('save').disabled = $('copy').disabled = !result() || Boolean(state.busy);
   if (desktop?.saveResultPNG) {
     const choose = state.chooseSaveLocation;
@@ -1284,11 +1506,17 @@ function update() {
   $('scale').value = String(state.exportScale);
   const scroll = $('panel').firstChild?.scrollTop ?? 0;
   const sheetScroll = document.querySelector('.sheet')?.scrollTop ?? 0;
+  const frameScrolls = [...document.querySelectorAll('.frame.pix')].map(f => [f.scrollLeft, f.scrollTop]);
   const focus = focusedControl();
+  activePixelLayouts = [];
   $('panel').replaceChildren(screen(state.stage));
   $('panel').firstChild.scrollTop = scroll;
   const sheet = document.querySelector('.sheet');
   if (sheet) sheet.scrollTop = sheetScroll;
+  const nextFrames = [...document.querySelectorAll('.frame.pix')];
+  if (nextFrames.length === frameScrolls.length) {
+    nextFrames.forEach((f, i) => { f.scrollLeft = frameScrolls[i][0]; f.scrollTop = frameScrolls[i][1]; });
+  }
   restoreFocus(focus);
 }
 
@@ -1309,6 +1537,10 @@ function restoreFocus(focus) {
 $('version').textContent = VERSION;
 checkUpdate();
 cloudKey.load().then(update, console.error);
+desktop?.onOpenFile?.(items => {
+  const files = items.map(({ name, bytes }) => new File([bytes], name));
+  if (files.length) takeFiles(files);
+});
 $('open').onclick = () => { if (!state.busy) $('file').click(); };
 $('file').onchange = event => { openFiles([...event.target.files]); event.target.value = ''; };
 $('save').onclick = save;
@@ -1332,13 +1564,63 @@ $('tabs').onkeydown = event => {
   update();
   document.querySelector(`[data-stage="${state.stage}"]`).focus();
 };
+function handleUndoRedo(back) {
+  const base = rawResult();
+  if (retouch.active && base && (back ? retouchHasUndo(state.stage, base) : retouchHasRedo(state.stage, base))) {
+    retouchStep(state.stage, base, back);
+    return;
+  }
+  stepSettings(back);
+}
 document.addEventListener('keydown', event => {
-  if (!(event.ctrlKey || event.metaKey)) return;
   const key = event.key.toLowerCase();
-  if (key === 'o') { event.preventDefault(); $('open').click(); }
-  if (key === 's') { event.preventDefault(); save(); }
-  if (key === 'z' && !typing()) { event.preventDefault(); stepSettings(!event.shiftKey); }
-  if (key === 'y' && !event.shiftKey && !typing()) { event.preventDefault(); stepSettings(false); }
+  if (event.ctrlKey || event.metaKey) {
+    if (key === 'o') { event.preventDefault(); $('open').click(); }
+    if (key === 's') { event.preventDefault(); save(); }
+    if (key === 'z' && !typing()) { event.preventDefault(); handleUndoRedo(!event.shiftKey); }
+    if (key === 'y' && !event.shiftKey && !typing()) { event.preventDefault(); handleUndoRedo(false); }
+    return;
+  }
+  if (event.key === 'Escape') {
+    if (state.jev) { state.jev = null; update(); return; }
+    if (retouch.active) { retouch.active = false; update(); return; }
+  }
+  if (typing() || state.jev) return;
+  if (event.code === 'Space' && !event.repeat) {
+    spaceHeld = true;
+    if (!retouch.active && result() && document.querySelector('.previews')) {
+      event.preventDefault();
+      spaceCompareBackup = state.compare;
+      if (!state.compare) {
+        state.compare = true;
+        update();
+        if (state.stage === 'dot' && !state.aligned) loadAligned();
+      }
+    }
+    return;
+  }
+  if (key === 'g' && document.querySelector('.previews')) { event.preventDefault(); setView('grid', !state.view.grid); return; }
+  if ((key === '+' || key === '=') && document.querySelector('.previews')) { event.preventDefault(); stepZoom(1); return; }
+  if (key === '-' && document.querySelector('.previews')) { event.preventDefault(); stepZoom(-1); return; }
+  if (key === '0' && document.querySelector('.previews')) { event.preventDefault(); setView('zoom', 'fit'); return; }
+  if (retouchHandleKey(key)) event.preventDefault();
+});
+document.addEventListener('keyup', event => {
+  if (event.code !== 'Space') return;
+  spaceHeld = false;
+  if (!retouch.active && state.compare !== spaceCompareBackup) {
+    state.compare = spaceCompareBackup;
+    update();
+  }
+});
+window.addEventListener('blur', () => {
+  if (spaceHeld) {
+    spaceHeld = false;
+    if (!retouch.active && state.compare !== spaceCompareBackup) {
+      state.compare = spaceCompareBackup;
+      update();
+    }
+  }
 });
 let dragDepth = 0;
 document.addEventListener('dragenter', event => { event.preventDefault(); dragDepth++; document.body.classList.add('dragging'); });

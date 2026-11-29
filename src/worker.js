@@ -1,6 +1,7 @@
 // 작업자(Web Worker): 변환과 AI를 화면과 따로 돌려 처리 중에도 창이 멈추지 않게 한다.
 // 일은 들어온 순서대로 하나씩 한다. 원본·캐릭터·선 지도는 여기 두고, 화면에는 결과 그림만 보낸다.
 let current = null; // { raw, wanted, upscaled, skipped, background, subject, faithful, whole, upscaleCache }
+let labCached = null; // { id, source } — 실험 탭에서 설정만 바꿀 때 원본 버퍼를 다시 복사하지 않게 캐시
 // 화면이 취소한 일 id. 일이 진행 단계(progress)를 알릴 때마다 보고 멈춘다.
 const cancelled = new Set();
 // 지금 열어 둔 그림(current)이 있어야 하는 일. 작업자를 새로 띄운 직후에는 current가 없다.
@@ -111,7 +112,13 @@ async function handle(job) {
       self.postMessage({ id: job.id, type: 'done', subject: cut }, [cut.bytes.buffer]);
     } else if (job.type === 'lab' || job.type === 'labBatch') {
       // 실험 탭: 받은 그림을 그 탭 설정으로 도트로 바꾼다(lab-core.js). 지금 열어 둔 그림은 건드리지 않는다.
-      const result = labCompute(job.source, job.options);
+      let source = job.source;
+      if (job.type === 'lab') {
+        if (source && job.sourceId) labCached = { id: job.sourceId, source };
+        else if (!source && labCached?.id === job.sourceId) source = labCached.source;
+      }
+      if (!source) throw new DotError('실험 탭 원본 이미지가 준비되지 않았습니다.');
+      const result = labCompute(source, job.options);
       self.postMessage({ id: job.id, type: 'done', ...result }, [result.bytes.buffer]);
     } else if (job.type === 'lab2') {
       const region = job.rectangles ? lab2Region(job.source, job.rectangles) : job.options.region;

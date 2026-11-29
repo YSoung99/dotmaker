@@ -105,43 +105,78 @@ function mapleSample(source, w, h) {
   const side = 4, sw = w * side, sh = h * side, src = source.bytes;
   const span = (k, n, size) => { const a = Math.floor(k * size / n); return [a, Math.max(a + 1, Math.floor((k + 1) * size / n))]; };
   const xs = Array.from({ length: sw }, (_, k) => span(k, sw, source.w)), ys = Array.from({ length: sh }, (_, k) => span(k, sh, source.h));
-  const middle = values => {
-    const s = values.slice().sort((a, b) => a - b), n = s.length;
-    return n % 2 ? s[n >> 1] : (s[n / 2 - 1] + s[n / 2]) / 2;
-  };
-  const cells = new Array(w * h).fill(null);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const points = [];
-    let coverage = 0;
-    for (let sy = 0; sy < side; sy++) for (let sx = 0; sx < side; sx++) {
-      const [x0, x1] = xs[x * side + sx], [y0, y1] = ys[y * side + sy];
-      let r = 0, g = 0, b = 0, a = 0;
-      for (let v = y0; v < y1; v++) for (let u = x0; u < x1; u++) {
-        const i = (v * source.w + u) * 4, alpha = src[i + 3];
-        r += src[i] * alpha; g += src[i + 1] * alpha; b += src[i + 2] * alpha; a += alpha;
-      }
-      const alpha = Math.round(a / ((x1 - x0) * (y1 - y0)));
-      coverage += alpha;
-      if (alpha > 127) points.push(mapleDecode(Math.round(r / a), Math.round(g / a), Math.round(b / a)));
+  const buf = new Float64Array(16);
+  const middle = (points, count, ch) => {
+    for (let i = 0; i < count; i++) {
+      const v = points[i][ch];
+      let j = i - 1;
+      while (j >= 0 && buf[j] > v) { buf[j + 1] = buf[j]; j--; }
+      buf[j + 1] = v;
     }
-    if (coverage * 2 < 255 * side * side || points.length === 0) continue;
-    const median = [0, 1, 2].map(k => middle(points.map(p => p[k])));
-    cells[y * w + x] = points.reduce((best, p) => (mapleDistance2(p, median) < mapleDistance2(best, median) ? p : best));
+    return count & 1 ? buf[count >> 1] : (buf[(count >> 1) - 1] + buf[count >> 1]) / 2;
+  };
+  const cells = new Array(w * h).fill(null), points = new Array(16);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let n = 0, coverage = 0;
+    for (let sy = 0; sy < side; sy++) {
+      const [y0, y1] = ys[y * side + sy];
+      for (let sx = 0; sx < side; sx++) {
+        const [x0, x1] = xs[x * side + sx];
+        let r = 0, g = 0, b = 0, a = 0;
+        for (let v = y0; v < y1; v++) {
+          const row = v * source.w;
+          for (let u = x0; u < x1; u++) {
+            const i = (row + u) * 4, alpha = src[i + 3];
+            r += src[i] * alpha; g += src[i + 1] * alpha; b += src[i + 2] * alpha; a += alpha;
+          }
+        }
+        const alpha = Math.round(a / ((x1 - x0) * (y1 - y0)));
+        coverage += alpha;
+        if (alpha > 127) points[n++] = mapleDecode(Math.round(r / a), Math.round(g / a), Math.round(b / a));
+      }
+    }
+    if (coverage * 2 < 255 * side * side || n === 0) continue;
+    const m0 = middle(points, n, 0), m1 = middle(points, n, 1), m2 = middle(points, n, 2);
+    let best = points[0], bestD = (best[0] - m0) ** 2 + (best[1] - m1) ** 2 + (best[2] - m2) ** 2;
+    for (let k = 1; k < n; k++) {
+      const p = points[k], d = (p[0] - m0) ** 2 + (p[1] - m1) ** 2 + (p[2] - m2) ** 2;
+      if (d < bestD) { bestD = d; best = p; }
+    }
+    cells[y * w + x] = best;
   }
   return cells;
 }
 
+/** 고정 크기 Int32Array 표에서 최다 득표 번호(동점은 작은 번호). 표가 없으면 -1. */
+function mapleMostArray(counts, used, usedLen) {
+  let best = -1, most = 0;
+  for (let k = 0; k < usedLen; k++) {
+    const key = used[k], v = counts[key];
+    if (v > most || (v === most && key < best)) { best = key; most = v; }
+  }
+  return best;
+}
+
 /** 주변 대부분이 다른 재질인 칸과 3칸보다 작은 조각을 주변 재질로 합친다. */
-function mapleCleanMaterials(material, opaque, w, h) {
+function mapleCleanMaterials(material, opaque, w, h, maxMaterials = 16) {
   const initial = material.slice();
+  const counts = new Int32Array(maxMaterials + 1), used = new Int32Array(maxMaterials + 1);
   for (const i of opaque) {
-    const x = i % w, y = (i / w) | 0, votes = new Map();
-    for (let v = Math.max(0, y - 1); v <= Math.min(h - 1, y + 1); v++) for (let u = Math.max(0, x - 1); u <= Math.min(w - 1, x + 1); u++) {
+    const x = i % w, y = (i / w) | 0;
+    const v0 = y > 0 ? y - 1 : 0, v1 = y + 1 < h ? y + 1 : h - 1;
+    const u0 = x > 0 ? x - 1 : 0, u1 = x + 1 < w ? x + 1 : w - 1;
+    let usedLen = 0;
+    for (let v = v0; v <= v1; v++) for (let u = u0; u <= u1; u++) {
+      if (u === x && v === y) continue;
       const m = initial[v * w + u];
-      if ((u !== x || v !== y) && m >= 0) votes.set(m, (votes.get(m) ?? 0) + 1);
+      if (m >= 0) {
+        if (counts[m] === 0) used[usedLen++] = m;
+        counts[m]++;
+      }
     }
-    const best = mapleMost(votes);
-    if (best !== null && votes.get(best) >= 6 && best !== initial[i]) material[i] = best;
+    const best = mapleMostArray(counts, used, usedLen);
+    if (best >= 0 && counts[best] >= 6 && best !== initial[i]) material[i] = best;
+    for (let k = 0; k < usedLen; k++) counts[used[k]] = 0;
   }
   const seen = new Uint8Array(material.length);
   for (const start of opaque) {
@@ -156,35 +191,45 @@ function mapleCleanMaterials(material, opaque, w, h) {
       }
     }
     if (component.length >= 3) continue;
-    const votes = new Map();
+    let usedLen = 0;
     for (const j of component) {
       const x = j % w, y = (j / w) | 0;
       for (const [dx, dy] of MAPLE_SIDES) {
         const u = x + dx, v = y + dy;
         if (u < 0 || v < 0 || u >= w || v >= h) continue;
         const m = material[v * w + u];
-        if (m >= 0 && m !== label) votes.set(m, (votes.get(m) ?? 0) + 1);
+        if (m >= 0 && m !== label) {
+          if (counts[m] === 0) used[usedLen++] = m;
+          counts[m]++;
+        }
       }
     }
-    const best = mapleMost(votes);
-    if (best !== null) for (const j of component) material[j] = best;
+    const best = mapleMostArray(counts, used, usedLen);
+    for (let k = 0; k < usedLen; k++) counts[used[k]] = 0;
+    if (best >= 0) for (const j of component) material[j] = best;
   }
 }
 
 /** 같은 재질 이웃 중 같은 단계가 allowed개 이하인 튀는 칸을 이웃 단계로 맞춘다. skip인 칸(가는 선)은 표를 던지지 않는다. */
 function mapleSmoothTones(tone, material, cells, skip, w, h, allowed) {
   const initial = tone.slice();
+  const counts = new Int32Array(8), used = new Int32Array(8);
   for (const i of cells) {
-    const x = i % w, y = (i / w) | 0, votes = new Map();
-    let same = 0;
-    for (let v = Math.max(0, y - 1); v <= Math.min(h - 1, y + 1); v++) for (let u = Math.max(0, x - 1); u <= Math.min(w - 1, x + 1); u++) {
+    const x = i % w, y = (i / w) | 0, m = material[i];
+    const v0 = y > 0 ? y - 1 : 0, v1 = y + 1 < h ? y + 1 : h - 1;
+    const u0 = x > 0 ? x - 1 : 0, u1 = x + 1 < w ? x + 1 : w - 1;
+    let same = 0, usedLen = 0;
+    for (let v = v0; v <= v1; v++) for (let u = u0; u <= u1; u++) {
       const j = v * w + u;
-      if ((u === x && v === y) || material[j] !== material[i] || skip[j]) continue;
+      if ((u === x && v === y) || material[j] !== m || skip[j]) continue;
       same++;
-      votes.set(initial[j], (votes.get(initial[j]) ?? 0) + 1);
+      const t = initial[j];
+      if (counts[t] === 0) used[usedLen++] = t;
+      counts[t]++;
     }
-    const best = mapleMost(votes);
-    if (same >= 5 && (votes.get(initial[i]) ?? 0) <= allowed && best !== null) tone[i] = best;
+    const best = mapleMostArray(counts, used, usedLen);
+    if (same >= 5 && counts[initial[i]] <= allowed && best >= 0) tone[i] = best;
+    for (let k = 0; k < usedLen; k++) counts[used[k]] = 0;
   }
 }
 
@@ -244,19 +289,25 @@ function mapleBoundaries(isOutline, material, ramps, opaque, w, h) {
 /** 외톨이 음영 점: 같은 재질·같은 음영 이웃(8방향)이 하나도 없는 칠 칸은, 같은 재질 이웃 중 가장 많은 음영으로 맞춘다. 맞춘 칸 수. */
 function mapleDropSpecks(material, tone, w, h) {
   const snapshot = tone.slice();
+  const counts = new Int32Array(8), used = new Int32Array(8);
   let fixed = 0;
   for (let i = 0; i < w * h; i++) {
     if (material[i] < 0 || snapshot[i] < 0) continue;
-    const x = i % w, y = (i / w) | 0, m = material[i], votes = new Map();
-    let alone = true;
-    for (let v = Math.max(0, y - 1); v <= Math.min(h - 1, y + 1); v++) for (let u = Math.max(0, x - 1); u <= Math.min(w - 1, x + 1); u++) {
+    const x = i % w, y = (i / w) | 0, m = material[i], own = snapshot[i];
+    const v0 = y > 0 ? y - 1 : 0, v1 = y + 1 < h ? y + 1 : h - 1;
+    const u0 = x > 0 ? x - 1 : 0, u1 = x + 1 < w ? x + 1 : w - 1;
+    let alone = true, usedLen = 0;
+    for (let v = v0; v <= v1; v++) for (let u = u0; u <= u1; u++) {
       const j = v * w + u;
       if ((u === x && v === y) || material[j] !== m || snapshot[j] < 0) continue;
-      if (snapshot[j] === snapshot[i]) alone = false;
-      votes.set(snapshot[j], (votes.get(snapshot[j]) ?? 0) + 1);
+      const t = snapshot[j];
+      if (t === own) alone = false;
+      if (counts[t] === 0) used[usedLen++] = t;
+      counts[t]++;
     }
-    const best = mapleMost(votes);
-    if (alone && best !== null) { tone[i] = best; fixed++; }
+    const best = mapleMostArray(counts, used, usedLen);
+    for (let k = 0; k < usedLen; k++) counts[used[k]] = 0;
+    if (alone && best >= 0) { tone[i] = best; fixed++; }
   }
   return fixed;
 }
@@ -278,7 +329,7 @@ function mapleBuild(source, w, h, options) {
   const assignment = mapleKmeans(features, Math.min(options.materials, opaque.length), mapleRandom(0));
   const material = new Array(count).fill(-1);
   opaque.forEach((i, n) => { material[i] = assignment[n]; });
-  mapleCleanMaterials(material, opaque, w, h);
+  mapleCleanMaterials(material, opaque, w, h, Math.max(16, options.materials));
   // 쓰인 재질만 많이 쓰인 순서로 다시 번호를 매긴다.
   const usage = new Map();
   for (const i of opaque) usage.set(material[i], (usage.get(material[i]) ?? 0) + 1);
@@ -289,17 +340,26 @@ function mapleBuild(source, w, h, options) {
 
   // 어두운 칸과, 그중 넓은 면(검은 옷 등)이 아닌 가는 선 칸. 가는 선은 윤곽선이 될 거라 음영 램프에서 뺀다
   // (넣으면 모든 재질의 가장 어두운 단계가 검정이 돼 금장식·흰 옷 안에 검은 잔점이 찍힌다).
-  const dark = Array.from({ length: count }, (_, i) => material[i] >= 0 && colors[i][0] < 0.42 && mapleChroma(colors[i]) < 0.06);
+  const dark = new Uint8Array(count);
+  const pw = w + 1, darkSum = new Int32Array(pw * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const d = material[i] >= 0 && colors[i][0] < 0.42 && mapleChroma(colors[i]) < 0.06 ? 1 : 0;
+      dark[i] = d;
+      rowSum += d;
+      darkSum[(y + 1) * pw + (x + 1)] = darkSum[y * pw + (x + 1)] + rowSum;
+    }
+  }
   const surface = i => {
     const x = i % w, y = (i / w) | 0;
-    let darkCount = 0, cells = 0;
-    for (let v = Math.max(0, y - 2); v <= Math.min(h - 1, y + 2); v++) for (let u = Math.max(0, x - 2); u <= Math.min(w - 1, x + 2); u++) {
-      cells++;
-      if (dark[v * w + u]) darkCount++;
-    }
-    return darkCount / cells > 0.45;
+    const x0 = x > 2 ? x - 2 : 0, x1 = x + 2 < w ? x + 2 : w - 1;
+    const y0 = y > 2 ? y - 2 : 0, y1 = y + 2 < h ? y + 2 : h - 1;
+    const darkCount = darkSum[(y1 + 1) * pw + (x1 + 1)] - darkSum[y0 * pw + (x1 + 1)] - darkSum[(y1 + 1) * pw + x0] + darkSum[y0 * pw + x0];
+    return darkCount / ((x1 - x0 + 1) * (y1 - y0 + 1)) > 0.45;
   };
-  const lineCell = Array.from({ length: count }, (_, i) => options.outline !== 'none' && dark[i] && !surface(i));
+  const lineCell = Array.from({ length: count }, (_, i) => options.outline !== 'none' && Boolean(dark[i]) && !surface(i));
 
   // 재질마다 음영 단계(0이 가장 어두움): 밝기만 보고 나눈다.
   const tone = new Array(count).fill(0);
@@ -356,6 +416,7 @@ function mapleBuild(source, w, h, options) {
   // 윤곽선: 가는 선 칸은 맞닿은 밝은 재질의 선 색, 바깥 테두리는 그 재질의 선 색
   if (options.outline !== 'none') {
     const outlineMaterial = material.slice(), isOutline = new Array(count).fill(false);
+    const counts = new Int32Array(materialCount + 1), used = new Int32Array(materialCount + 1);
     for (const i of opaque) {
       const x = i % w, y = (i / w) | 0;
       const outer = MAPLE_SIDES.some(([dx, dy]) => {
@@ -364,13 +425,20 @@ function mapleBuild(source, w, h, options) {
       });
       if (outer) isOutline[i] = true;
       if (dark[i] && lineCell[i]) {
-        const votes = new Map();
-        for (let v = Math.max(0, y - 1); v <= Math.min(h - 1, y + 1); v++) for (let u = Math.max(0, x - 1); u <= Math.min(w - 1, x + 1); u++) {
+        const v0 = y > 0 ? y - 1 : 0, v1 = y + 1 < h ? y + 1 : h - 1;
+        const u0 = x > 0 ? x - 1 : 0, u1 = x + 1 < w ? x + 1 : w - 1;
+        let usedLen = 0;
+        for (let v = v0; v <= v1; v++) for (let u = u0; u <= u1; u++) {
           const j = v * w + u;
-          if ((u !== x || v !== y) && material[j] >= 0 && !dark[j]) votes.set(material[j], (votes.get(material[j]) ?? 0) + 1);
+          if ((u !== x || v !== y) && material[j] >= 0 && !dark[j]) {
+            const m = material[j];
+            if (counts[m] === 0) used[usedLen++] = m;
+            counts[m]++;
+          }
         }
-        const best = mapleMost(votes);
-        if (best !== null) { isOutline[i] = true; outlineMaterial[i] = best; }
+        const best = mapleMostArray(counts, used, usedLen);
+        for (let k = 0; k < usedLen; k++) counts[used[k]] = 0;
+        if (best >= 0) { isOutline[i] = true; outlineMaterial[i] = best; }
       }
     }
     if (options.boundary) mapleBoundaries(isOutline, material, ramps, opaque, w, h);

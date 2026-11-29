@@ -19,4 +19,10 @@ contextBridge.exposeInMainWorld('dotmakerDesktop', {
   } : {}),
   updateSupported: () => ipcRenderer.invoke('update:supported'),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  onOpenFile: listener => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('file:opened', handler);
+    ipcRenderer.send('file:ready');
+    return () => ipcRenderer.removeListener('file:opened', handler);
+  },
 });

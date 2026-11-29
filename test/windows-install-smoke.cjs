@@ -9,6 +9,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { version } = require('../package.json');
 const { expression, expected } = require('./outline-scenario.cjs');
 const { dotResizeExpression, dotResizeExpected } = require('./dot-resize-scenario.cjs');
+const { featuresExpression, featuresExpected } = require('./features-scenario.cjs');
 
 async function findPage(debugPortFile, app) {
   for (let attempt = 0; attempt < 120; attempt++) {
@@ -109,6 +110,9 @@ async function main() {
     const dotResize = await evaluate(socket, dotResizeExpression);
     assert.deepEqual(dotResize, dotResizeExpected);
     console.log('윈도우 설치판 도트 축소 방식 검증 통과', dotResize);
+    const features = await evaluate(socket, featuresExpression);
+    assert.deepEqual(features, featuresExpected);
+    console.log('윈도우 설치판 새 기능·실험실 검증 통과', features);
     console.log('PNG 버튼과 Ctrl+S로 내 문서에 저장하고 이름 충돌 회피 확인');
     console.log('윈도우 EXE 설치 및 실행 검증 통과', checks);
   } finally {

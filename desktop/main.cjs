@@ -1,7 +1,7 @@
 // 도트메이커 설치형 프로그램 본체. 화면은 dist/도트메이커.html을 그대로 띄우고,
 // 브라우저에서 막히는 JEV(LLM Gateway) 요청만 여기서 대신 보낸다. API 키(JEV·클라우드 AI)는 운영체제 암호화 저장소로 보관한다.
 // 업데이트(윈도우·맥·리눅스)도 여기서 확인하고 받는다.
-const { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, safeStorage, screen, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { registerAdaptive } = require('./adaptive.cjs');
@@ -250,15 +250,80 @@ function checkForUpdates(manual) {
 handle('update:supported', () => Boolean(updater));
 handle('update:check', () => { checkForUpdates(true); return true; });
 
+// ───────────── 창 크기·위치 기억 & 파일 열기(연결 프로그램·아이콘 드롭)
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+const windowStateFile = () => path.join(app.getPath('userData'), 'window-state.json');
+
+function loadWindowState() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(windowStateFile(), 'utf8'));
+    const width = Math.max(760, Number(saved.width) || 1100);
+    const height = Math.max(560, Number(saved.height) || 800);
+    const visible = typeof saved.x === 'number' && typeof saved.y === 'number'
+      && screen.getAllDisplays().some(({ workArea: a }) => saved.x < a.x + a.width - 80 && saved.x + width > a.x + 80 && saved.y < a.y + a.height - 60 && saved.y + height > a.y + 40);
+    return { width, height, ...(visible ? { x: saved.x, y: saved.y } : {}), maximized: Boolean(saved.maximized) };
+  } catch {
+    return { width: 1100, height: 800, maximized: false };
+  }
+}
+
+function saveWindowState(window) {
+  try {
+    const file = windowStateFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const bounds = window.isMaximized() ? window.getNormalBounds() : window.getBounds();
+    fs.writeFileSync(file, JSON.stringify({ ...bounds, maximized: window.isMaximized() }));
+  } catch { /* 저장 실패는 무시 */ }
+}
+
+let pendingFiles = [];
+let rendererReady = false;
+
+function extractImagePaths(argv) {
+  return argv.slice(app.isPackaged ? 1 : 2).filter(arg => arg && !arg.startsWith('-') && IMAGE_EXT.test(arg) && fs.existsSync(arg));
+}
+
+async function sendFilesToRenderer(paths) {
+  const window = mainWindow();
+  if (!window || !rendererReady || !paths.length) {
+    pendingFiles.push(...paths);
+    return;
+  }
+  const files = [];
+  for (const filePath of paths) {
+    try {
+      const data = await fs.promises.readFile(filePath);
+      files.push({ name: path.basename(filePath), bytes: new Uint8Array(data) });
+    } catch { /* 읽지 못한 파일은 건너뜀 */ }
+  }
+  if (files.length && !window.isDestroyed()) window.webContents.send('file:opened', files);
+}
+
+ipcMain.on('file:ready', event => {
+  if (!trusted(event)) return;
+  rendererReady = true;
+  if (pendingFiles.length) {
+    const list = pendingFiles;
+    pendingFiles = [];
+    sendFilesToRenderer(list);
+  }
+});
+
 function createWindow() {
+  const saved = loadWindowState();
   const window = new BrowserWindow({
-    width: 1100, height: 800, minWidth: 760, minHeight: 560,
+    width: saved.width, height: saved.height,
+    ...(saved.x !== undefined ? { x: saved.x, y: saved.y } : {}),
+    minWidth: 760, minHeight: 560,
     title: '도트메이커',
-    backgroundColor: '#1c1b1a',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1c1b1a' : '#f4f3f1',
     // 리눅스는 창 아이콘을 따로 알려 줘야 작업 표시줄에 프로그램 아이콘이 보인다(맥·윈도우는 설치 파일의 아이콘을 쓴다).
     ...(process.platform === 'linux' ? { icon: path.join(__dirname, 'icons', 'icon.png') } : {}),
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
   });
+  if (saved.maximized) window.maximize();
+  window.on('close', () => saveWindowState(window));
+  window.on('closed', () => { rendererReady = false; });
   window.removeMenu();
   // 설명서의 바깥 링크(https만)는 기본 브라우저로 연다. 창 안에서는 도트메이커 파일 밖으로 이동하지 않는다.
   const openOutside = url => { if (/^https:/i.test(url)) shell.openExternal(url); };
@@ -275,11 +340,33 @@ function createWindow() {
   window.loadFile(path.join(__dirname, '..', 'dist', '도트메이커.html'));
 }
 
-app.whenReady().then(() => {
-  setupUpdater();
-  createWindow();
-  // 창이 뜨고 조금 뒤에 확인한다(켜는 속도에 영향 없게).
-  if (updater) setTimeout(() => checkForUpdates(false), 3000);
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
-});
+const isRemoteDebug = process.argv.some(arg => arg.startsWith('--remote-debugging-port'));
+const gotLock = isRemoteDebug ? true : app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  if (!isRemoteDebug) {
+    app.on('second-instance', (_event, argv) => {
+      const window = mainWindow();
+      if (window) {
+        if (window.isMinimized()) window.restore();
+        window.focus();
+      }
+      const paths = extractImagePaths(argv);
+      if (paths.length) sendFilesToRenderer(paths);
+    });
+  }
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    if (IMAGE_EXT.test(filePath)) sendFilesToRenderer([filePath]);
+  });
+  app.whenReady().then(() => {
+    pendingFiles.push(...extractImagePaths(process.argv));
+    setupUpdater();
+    createWindow();
+    // 창이 뜨고 조금 뒤에 확인한다(켜는 속도에 영향 없게).
+    if (updater) setTimeout(() => checkForUpdates(false), 3000);
+    app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  });
+}
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
