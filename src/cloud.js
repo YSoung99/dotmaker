@@ -254,3 +254,102 @@ async function cloudPaint(id, key, subject, size, options) {
   if (!b64) throw new CloudError('OpenAI: 응답에 그림이 없습니다.');
   return { blob: base64ToBlob(b64), pixel: false, cost: openaiCost(body.usage) };
 }
+
+/**
+ * 격자 보존 AI 부분 리터치용 좌표 눈금 PNG를 만든다.
+ * 픽셀을 정수배 확대하고 위·왼쪽 여백(22px)에 좌표 숫자를 그려 비전 모델이 정확한 (x, y)를 읽게 한다.
+ */
+async function gridAnnotatedPNG(picture) {
+  const pad = 22;
+  const k = Math.max(4, Math.min(14, Math.floor(560 / Math.max(picture.w, picture.h))));
+  const gw = picture.w * k, gh = picture.h * k;
+  const canvas = document.createElement('canvas');
+  canvas.width = pad + gw;
+  canvas.height = pad + gh;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#202226';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // 체커보드 배경 위에 스프라이트 표시
+  ctx.fillStyle = '#dcdcdc';
+  ctx.fillRect(pad, pad, gw, gh);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(toCanvas(picture), pad, pad, gw, gh);
+
+  const step = Math.max(picture.w, picture.h) <= 48 ? 8 : 10;
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillStyle = '#e5e7eb';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let x = 0; x < picture.w; x += step) {
+    const px = pad + x * k;
+    ctx.beginPath(); ctx.moveTo(px + 0.5, pad); ctx.lineTo(px + 0.5, pad + gh); ctx.stroke();
+    ctx.fillText(String(x), px + k * 0.5, pad * 0.5);
+  }
+  ctx.textAlign = 'right';
+  for (let y = 0; y < picture.h; y += step) {
+    const py = pad + y * k;
+    ctx.beginPath(); ctx.moveTo(pad, py + 0.5); ctx.lineTo(pad + gw, py + 0.5); ctx.stroke();
+    ctx.fillText(String(y), pad - 4, py + k * 0.5);
+  }
+
+  const blob = await new Promise(done => canvas.toBlob(done, 'image/png'));
+  return { blob, base64: await blobToBase64(blob) };
+}
+
+/**
+ * 격자 보존 AI 부분 리터치: 기존 이미지에 픽셀 단위 도구 호출 JSON({"note","ops"})만 생성받는다.
+ * 기존 Gemini / OpenAI API 키를 그대로 사용한다.
+ */
+async function cloudAiRetouch(id, key, { picture, reference = null, instruction, palette = [], lockPalette = true }) {
+  if (id !== 'gemini' && id !== 'openai') {
+    throw new CloudError('AI 부분 리터치는 Gemini 또는 OpenAI 키만 지원합니다.');
+  }
+  const paletteHex = (palette ?? []).map(([r, g, b]) =>
+    '#' + ((1 << 24) | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)).toString(16).slice(1));
+  const prompt = lab2BuildAiRetouchPrompt({ w: picture.w, h: picture.h, paletteHex, instruction, lockPalette });
+  const annotated = await gridAnnotatedPNG(picture);
+  const refImg = reference ? await whitePNG(reference, 512, 512) : null;
+
+  if (id === 'gemini') {
+    const parts = [
+      { text: prompt },
+      { inline_data: { mime_type: 'image/png', data: annotated.base64 } },
+    ];
+    if (refImg) parts.push({ inline_data: { mime_type: 'image/png', data: refImg.base64 } });
+    const response = await send('Gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        contents: [{ parts }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+      }),
+    });
+    if (!response.ok) throw await failure('Gemini', response);
+    const body = await response.json();
+    const text = body?.candidates?.[0]?.content?.parts?.map(p => p?.text || '').join('\n') ?? '';
+    return lab2ParseAiOps(text);
+  }
+
+  const content = [
+    { type: 'text', text: prompt },
+    { type: 'image_url', image_url: { url: `data:image/png;base64,${annotated.base64}` } },
+  ];
+  if (refImg) content.push({ type: 'image_url', image_url: { url: `data:image/png;base64,${refImg.base64}` } });
+  const response = await send('OpenAI', 'https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model: 'gpt-4o',
+      temperature: 0.2,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content }],
+    }),
+  });
+  if (!response.ok) throw await failure('OpenAI', response);
+  const body = await response.json();
+  const text = body?.choices?.[0]?.message?.content ?? '';
+  return lab2ParseAiOps(text);
+}

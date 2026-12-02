@@ -1650,6 +1650,11 @@ async function loadTabFile(file, stage) {
   state.error = null;
   update();
   try {
+    // 실험실 2의 GIF 움짤 모드는 첫 장면만이 아니라 모든 프레임을 읽는다.
+    if (stage === 'lab2' && state.lab2.mode === 'gif' && /\.gif$/i.test(file.name)) {
+      lab2SetGifInput(new Uint8Array(await file.arrayBuffer()), file.name);
+      return;
+    }
     const picture = await loadPictureFile(file);
     if (stage === 'lab2') { lab2SetInput(picture, file.name); state.notice = null; }
     else if (stage === 'lab') setLabInput(picture, file.name);
