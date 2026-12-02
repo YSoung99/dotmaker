@@ -81,7 +81,7 @@ async function main() {
 
     const features = await evaluate(socket, featuresExpression);
     assert.deepEqual(features, featuresExpected);
-    console.log('맥 설치판 새 기능·실험실 검증 통과', features);
+    console.log('맥 설치판 새 기능 검증 통과', features);
     console.log('맥 APP 설치 및 실행 검증 통과', checks);
   } finally {
     socket?.close();

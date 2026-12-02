@@ -5,9 +5,6 @@ const STAGES = {
   dot: { name: '도트화', instruction: '캐릭터를 원하는 크기의 투명 PNG로 바꿉니다.' },
   repair: { name: 'AI 보정', instruction: '클라우드 AI로 캐릭터를 도트 그림으로 다시 그립니다(내 API 키 필요).',
     detail: '클라우드 AI(PixelLab·Gemini·OpenAI)에 캐릭터를 보내 도트 그림으로 다시 그립니다. 쓰려면 그 서비스의 내 API 키가 필요합니다.' },
-  lab: { name: '실험', instruction: '도트 크기와 색 수만 골라 그림을 도트로 바꿉니다.',
-    detail: '베타: 도트 크기와 색 수만 골라 그림을 도트로 바꿉니다. 배경 지우기를 끄면 그림 전체를 배경째 바꿉니다. 다른 탭의 결과에는 영향을 주지 않습니다.' },
-  lab2: { name: '실험실 2', instruction: '작은 디테일을 보호하거나 원본의 색면을 정리해 도트로 바꿉니다.' },
   help: { name: '설명서' },
 };
 
@@ -67,8 +64,6 @@ const state = {
   view: savedView(),  // 미리보기 확대·격자·배경
   aligned: null,    // 비교용 원본 그림(결과 칸에 맞춘 것). 그림이나 크기가 바뀌면 다시 만든다
   notice: null,     // 여러 장 저장·복사 결과 안내
-  lab: labInitial(),  // 실험 탭(베타) — lab.js
-  lab2: lab2Initial(),
   retryWhole: null, // 캐릭터 분리에 실패한 파일(‘분리 없이 그대로 변환’ 버튼용)
   exportScale: [1, 2, 4, 8].includes(store.get('exportScale', 1)) ? store.get('exportScale', 1) : 1,
   chooseSaveLocation: store.get('chooseSaveLocation', true) !== false,
@@ -129,7 +124,7 @@ const engine = (() => {
   const done = () => { clearTimeout(timer); running = null; if (waiting.length === 0) state.busy = null; pump(); update(); };
   const enqueue = job => {
     if (!worker) { state.error = '이 브라우저에서 작업자를 시작하지 못했습니다. 크롬·엣지 최신 버전으로 열어 주세요.'; update(); job.fail?.(state.error); return; }
-    const drops = { open: ['open', 'resize', 'redot'], resize: ['resize', 'redot'], redot: ['redot'], lab: ['lab'] }[job.type] ?? [];
+    const drops = { open: ['open', 'resize', 'redot'], resize: ['resize', 'redot'], redot: ['redot'] }[job.type] ?? [];
     const cancelled = waiting.filter(other => drops.includes(other.type));
     waiting = waiting.filter(other => !drops.includes(other.type));
     for (const other of cancelled) other.fail?.('새 작업이 들어와 대기 중이던 작업을 취소했습니다.');
@@ -165,7 +160,6 @@ const engine = (() => {
     done();
   };
   const startWorker = () => {
-    if (typeof labSentSourceId !== 'undefined') labSentSourceId = 0;
     const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
     try {
       worker = new Worker(url);
@@ -355,19 +349,17 @@ function applyOpened(data, original, name) {
   state.fileName = name;
   state.cloud.result = null;
   retouchReset('repair');
-  labReset();
   state.aligned = null;
   state.compare = false;
   if (state.stage !== 'help') state.stage = 'dot';
 }
 
-/** 한 장이면 열고, 여러 장이면 지금 설정으로 모두 바꿔 고른 폴더에 저장한다(실험 탭에서는 실험 탭 설정으로). */
+/** 한 장이면 열고, 여러 장이면 지금 설정으로 모두 바꿔 고른 폴더에 저장한다. */
 function openFiles(files) {
   const images = files.filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name));
   if (!images.length || state.busy) return;
-  if (state.stage === 'lab2' || state.stage === 'repair') loadTabFile(images[0], state.stage);
-  else if (images.length > 1) (state.stage === 'lab' ? labBatch : batch)(images);
-  else if (state.stage === 'lab') loadTabFile(images[0], 'lab');
+  if (state.stage === 'repair') loadTabFile(images[0], state.stage);
+  else if (images.length > 1) batch(images);
   else open(images[0]);
 }
 
@@ -490,8 +482,6 @@ function redot() {
 
 /** 직접 손보기 전의 기본 변환 결과. */
 function rawResult(stage = state.stage) {
-  if (stage === 'lab') return state.lab.result;
-  if (stage === 'lab2') return state.lab2.results[state.lab2.mode]?.picture ?? null;
   if (stage === 'repair' && !state.product) return state.cloud.result?.final ?? null;
   if (!state.product) return null;
   if (stage === 'reduce') return state.product.reduced;
@@ -571,10 +561,8 @@ async function runCloud() {
   update();
 }
 
-/** 현재 탭이 다루는 원본 파일 이름(실험·실험실 2·AI 보정 탭에 따로 넣은 그림이 있으면 그 이름). */
+/** 현재 탭이 다루는 원본 파일 이름(AI 보정 탭에 따로 넣은 그림이 있으면 그 이름). */
 function activeFileName(stage = state.stage) {
-  if (stage === 'lab') return state.lab.input?.name ?? state.fileName;
-  if (stage === 'lab2') return state.lab2.input?.name ?? state.fileName;
   if (stage === 'repair') return state.cloud.input?.name ?? state.fileName;
   return state.fileName;
 }
@@ -688,57 +676,46 @@ function resetDotSettings() {
 }
 
 // ───────────── 되돌리기(설정 히스토리)
-// 도트화·실험 탭의 설정 변경(도트화 결과 크기 포함)을 탭마다 기억해 Ctrl/⌘+Z로 되돌리고 Ctrl/⌘+Shift+Z 또는 Ctrl+Y로 다시 한다.
-const settingsHistory = { dot: { undo: [], redo: [] }, lab: { undo: [], redo: [] } };
+// 도트화 탭의 설정 변경(도트화 결과 크기 포함)을 기억해 Ctrl/⌘+Z로 되돌리고 Ctrl/⌘+Shift+Z 또는 Ctrl+Y로 다시 한다.
+const settingsHistory = { dot: { undo: [], redo: [] } };
 const HISTORY_LIMIT = 100;
 
-const settingsOf = tab => (tab === 'dot'
-  ? { settings: { ...state.settings }, width: state.width, height: state.height, linkSize: state.linkSize }
-  : Object.fromEntries(LAB_KEYS.map(k => [k, state.lab[k]])));
+const settingsOf = () => ({ settings: { ...state.settings }, width: state.width, height: state.height, linkSize: state.linkSize });
 
 /** 설정을 바꾸기 직전에 부른다. 새로 바꾸면 '다시 하기'할 것은 버린다. */
 function rememberSettings(tab) {
   const history = settingsHistory[tab];
-  history.undo.push(settingsOf(tab));
+  history.undo.push(settingsOf());
   if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
   history.redo = [];
 }
 
-function restoreSettings(tab, saved) {
-  if (tab === 'dot') {
-    const { settings, width, height, linkSize = true } = saved;
-    const changedSize = width !== state.width || height !== state.height;
-    state.settings = settings;
-    state.width = width;
-    state.height = height;
-    state.linkSize = linkSize;
-    store.set('settings', settings);
-    store.set('size', Number(width));
-    store.set('height', Number(height));
-    store.set('linkSize', linkSize);
-    if (changedSize) state.aligned = null;
-    state.notice = null;
-    state.jevApplied = false;
-    update();
-    if (changedSize) resize(); else redot();
-    return;
-  } else {
-    Object.assign(state.lab, saved);
-    for (const k of LAB_KEYS) store.set('lab.' + k, state.lab[k]);
-    labReset();
-  }
+function restoreSettings(saved) {
+  const { settings, width, height, linkSize = true } = saved;
+  const changedSize = width !== state.width || height !== state.height;
+  state.settings = settings;
+  state.width = width;
+  state.height = height;
+  state.linkSize = linkSize;
+  store.set('settings', settings);
+  store.set('size', Number(width));
+  store.set('height', Number(height));
+  store.set('linkSize', linkSize);
+  if (changedSize) state.aligned = null;
   state.notice = null;
+  state.jevApplied = false;
   update();
+  if (changedSize) resize(); else redot();
 }
 
-/** back: 되돌리기(아니면 다시 하기). 지금 탭이 도트화·실험이 아니거나 기록이 없으면 아무것도 안 한다. */
+/** back: 되돌리기(아니면 다시 하기). 지금 탭이 도트화가 아니거나 기록이 없으면 아무것도 안 한다. */
 function stepSettings(back) {
   if (state.operation) return;
   const history = settingsHistory[state.stage];
   const from = back ? history?.undo : history?.redo;
   if (!from?.length) return;
-  (back ? history.redo : history.undo).push(settingsOf(state.stage));
-  restoreSettings(state.stage, from.pop());
+  (back ? history.redo : history.undo).push(settingsOf());
+  restoreSettings(from.pop());
 }
 
 /** 글자를 입력하는 칸(입력칸·글상자)에 포커스가 있는지. 이때는 브라우저 기본 되돌리기를 쓴다. */
@@ -1156,8 +1133,6 @@ function finishRow(off) {
 
 function controls(stage) {
   if (stage === 'repair') return cloudControls();
-  if (stage === 'lab') return labControls();
-  if (stage === 'lab2') return lab2Controls();
   const loaded = Boolean(state.product);
   const sizeRow = row(sizeControl(), upscaleControl(), el('span', { className: 'spacer' }),
     el('button', { type: 'button', textContent: '기본값으로', disabled: Boolean(state.operation),
@@ -1297,10 +1272,6 @@ function statusLine(stage) {
     status.textContent = state.product.status;
   } else if (stage === 'repair' && state.cloud.result) {
     status.textContent = state.cloud.result.status;
-  } else if (stage === 'lab' && state.lab.result) {
-    status.textContent = state.lab.status;
-  } else if (stage === 'lab2') {
-    status.textContent = state.lab2.results[state.lab2.mode]?.status ?? '';
   }
   return status;
 }
@@ -1315,22 +1286,9 @@ function compareButton(showing) {
 function screen(stage) {
   if (stage === 'help') return helpScreen();
   const guide = (stage === 'dot' && DOT_GUIDES[state.settings.method]) || STAGES[stage];
-  const page = el('div', { className: stage === 'lab2' ? 'screen lab2' : 'screen' }, el('p', { className: 'muted guide' }, guide.instruction, guide.detail && tip(guide.detail)), controls(stage));
+  const page = el('div', { className: 'screen' }, el('p', { className: 'muted guide' }, guide.instruction, guide.detail && tip(guide.detail)), controls(stage));
   let retouchBase = null;
-  if (stage === 'lab2') {
-    const content = lab2Preview();
-    if (content) page.append(content);
-  } else if (stage === 'lab' && labSource()) {
-    const base = rawResult('lab'), shown = result('lab');
-    const labOrig = (state.lab.cutout && state.lab.cut?.picture) || labSource();
-    const showing = Boolean(state.compare && shown && labOrig);
-    const actions = shown ? [compareButton(showing), retouchToggleButton(base)] : [];
-    const after = showing
-      ? preview('원본 (같은 자리)', labOrig, false, actions, { displaySize: shown, smooth: true, sizeText: `${shown.w} × ${shown.h} px 자리` })
-      : preview('결과', shown, true, actions, { retouchBase: retouch.active ? base : null });
-    retouchBase = base;
-    page.append(el('div', { className: 'previews' }, preview('원본', labSource(), false), after));
-  } else if (stage === 'repair' && (state.product || state.cloud.input)) {
+  if (stage === 'repair' && (state.product || state.cloud.input)) {
     const r = state.cloud.result, input = state.cloud.input;
     const base = rawResult('repair'), shown = result('repair');
     const showing = Boolean(state.compare && shown && r?.ai);
@@ -1397,24 +1355,11 @@ function helpScreen() {
       '<b>PNG 저장</b>: 지금 탭의 결과를 저장합니다. <kbd>Ctrl</kbd>+<kbd>S</kbd> · 저장 배율(1·2·4·8배)은 번짐 없이 키웁니다.',
       ...(desktop?.saveResultPNG ? ['<b>저장 위치 지정</b>: 켜면 PNG를 저장할 폴더와 파일명을 고릅니다. 다음 저장 창은 마지막으로 저장한 폴더에서 열립니다. 끄면 내 문서에 바로 저장합니다.'] : []),
       '<b>복사</b>: 지금 탭의 결과를 저장 배율대로 클립보드에 복사합니다. <kbd>Ctrl</kbd>+<kbd>C</kbd>',
-      '<b>되돌리기</b>: 도트화·실험 탭의 설정·크기 변경과 직접 손보기 작업을 되돌립니다. <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기는 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 또는 <kbd>Ctrl</kbd>+<kbd>Y</kbd>(맥은 <kbd>⌘</kbd>). 글자 입력 칸에 커서가 있을 때는 그 칸의 글자를 되돌립니다.',
+      '<b>되돌리기</b>: 도트화 탭의 설정·크기 변경과 직접 손보기 작업을 되돌립니다. <kbd>Ctrl</kbd>+<kbd>Z</kbd> · 다시 하기는 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> 또는 <kbd>Ctrl</kbd>+<kbd>Y</kbd>(맥은 <kbd>⌘</kbd>). 글자 입력 칸에 커서가 있을 때는 그 칸의 글자를 되돌립니다.',
       '<b>직접 손보기</b>(결과 위 버튼): 변환 결과에서 눈·입·잔픽셀을 연필(<kbd>B</kbd>)·지우개(<kbd>E</kbd>)·스포이드(<kbd>I</kbd> / <kbd>Alt</kbd>+클릭)·채우기(<kbd>F</kbd>)·색 치환(<kbd>R</kbd>)·좌우 대칭(<kbd>M</kbd>)으로 바로 다듬습니다.',
-      '<b>원본 보기</b>(결과 위 버튼): 도트화·실험·AI 보정 탭 모두에서 결과 자리에 원본을 같은 배율·격자로 겹쳐 봅니다. <kbd>Space</kbd>를 꾹 누르고 있으면 잠시 원본을 비춰 봅니다.',
+      '<b>원본 보기</b>(결과 위 버튼): 도트화·AI 보정 탭 모두에서 결과 자리에 원본을 같은 배율·격자로 겹쳐 봅니다. <kbd>Space</kbd>를 꾹 누르고 있으면 잠시 원본을 비춰 봅니다.',
       '<b>보기</b>(미리보기 위): 결과를 맞춤·1×~16×로 키워 보고(<kbd>Ctrl</kbd>+휠, <kbd>+</kbd>/<kbd>-</kbd>/<kbd>0</kbd>), 드래그로 화면을 이동하며, <kbd>G</kbd>로 <b>격자</b>를 켜고 끌 수 있습니다.',
       '결과 크기·도트화 방식·AI 업스케일·체크 항목·저장 배율은 <b>다음에 켤 때도 그대로</b>입니다.',
-    ])),
-    section('실험 탭 (베타)', list([
-      '도트 크기와 색 수만 골라 그림을 도트로 바꿉니다. 도트화 탭에서 연 원본을 쓰거나, 이 탭에 다른 그림을 넣을 수 있습니다(끌어다 놓기·붙여넣기 가능).',
-      '<b>배경 지우기</b>(기본 켬): 캐릭터만 남기고 배경을 지운 뒤 도트로 바꿉니다. 끄면 <b>그림 전체를 배경째</b> 바꿉니다. 배경을 지우지 못하는 그림은 그림 전체를 바꿉니다.',
-      '<b>도트 크기</b>: 원본 몇 픽셀을 한 칸으로 묶을지입니다. 결과는 원본 비율 그대로이고, 한 변이 250칸을 넘지 않게 맞춥니다.',
-      `<b>결과 크기</b>: 긴 변 ${SETTINGS.size.min}~${SETTINGS.size.max}칸 중에서 고르면 원본 비율 그대로 그 크기에 맞춥니다(이때 도트 크기는 쓰지 않음). <b>도트 크기대로</b>로 두면 도트 크기를 씁니다.`,
-      '<b>줄이는 방식</b>: <b>평균</b>은 칸 안의 색을 섞습니다. <b>투표</b>는 칸마다 가장 넓은 색 영역을 고르고 그 영역의 원본 색으로 칠해, 경계가 탁해지지 않고 선이 또렷합니다. <b>PixelOE</b>는 축소 전에 대비가 큰 가는 선·하이라이트를 살짝 넓혀 32~64px 작은 크기에서도 디테일을 살립니다. <b>격자 정렬</b>은 AI 그림이나 어긋난 도트의 숨은 격자 간격을 자동 복원합니다.',
-      '<b>전처리·마무리</b>: <b>질감 정리</b>는 경계를 지킨 채 붓질·노이즈를 평탄화합니다. <b>디더링</b>(Bayer 2×2·4×4)은 적은 색수에서 계단 현상을 줄이고, <b>계단 정리</b>는 L자 겹픽셀을 지우며, <b>유채색 윤곽선</b>은 바깥 검은 선을 안쪽 색 계열로 입체감 있게 바꿉니다.',
-      '<b>메이플 램프</b>: 비슷한 색을 재질로 묶고(재질 수 2~16), 재질마다 밝기 단계(음영 2~5단계)와 색 있는 윤곽선을 만듭니다. 게임 스킨처럼 명암과 색을 살릴 때 씁니다. <b>윤곽선</b>은 진한 잉크(한 가지 진한 고동색)·재질 색(재질마다 어두운 색)·없음 중에서 고르고, <b>휴 시프트</b>는 그림자를 보라·파랑 쪽으로 틀어 색감을 살리며, <b>재질 경계선</b>은 색이 크게 다른 재질 사이에 선을 긋습니다. 혼자 튀는 음영 점은 자동으로 정리합니다. 팔레트(색 뽑는 방식)는 쓰지 않습니다.',
-      '<b>작은 디테일 지키기</b>(투표): 칸보다 가는 선과 눈 하이라이트가 사라지지 않게 합니다. <b>외곽선 틈 메우기</b>(투표): 배경을 지운 그림의 어두운 바깥 외곽선이 한 칸 끊긴 곳을 메웁니다.',
-      '<b>자동 추출</b>: 그림에서 가장 가까운 8~256색을 골라 원본 색감을 유지합니다. <b>커스텀 팔레트</b>: 색 칸을 눌러 정한 색만 씁니다(기본은 옛 PC 느낌의 16색).',
-      '<b>여러 장 한꺼번에</b>: 실험 탭에서 이미지를 여러 장 끌어다 놓거나 <b>이미지 열기…</b>로 여러 장 고르면, 저장할 폴더를 묻고 <b>실험 탭 설정</b>(배경 지우기·줄이는 방식·색·저장 배율)으로 모두 바꿔 그 폴더에 저장합니다.',
-      '베타 기능이라 동작과 화면이 바뀔 수 있습니다.',
     ])),
     section('도트화 설정', list([
       '<b>캐릭터를 분리하지 못했을 때</b>: 오류 문구 옆의 <b>분리 없이 그대로 변환</b>을 누르면 배경을 지우지 않고 그림 전체를 그대로 도트로 바꿉니다.',
@@ -1441,10 +1386,10 @@ function helpScreen() {
       '판정할 때 배경을 분리한 원본과 후보 그림이 LLM Gateway로 전송되며, 요금은 내 키 계정에 청구됩니다. 한 번에 10~20초쯤 걸립니다.',
     ])),
     section('AI 파일',
-      el('p', { innerHTML: 'AI 기능(AI 업스케일·배경 분리·부위 선택)은 처음 쓸 때 아래 파일을 <b>자동으로 받아 이 프로그램의 저장소에 보관</b>합니다(받다 끊기면 이어받음). 그다음부터는 인터넷 없이 됩니다.' }),
+      el('p', { innerHTML: 'AI 기능(AI 업스케일·배경 분리)은 처음 쓸 때 아래 파일을 <b>자동으로 받아 이 프로그램의 저장소에 보관</b>합니다(받다 끊기면 이어받음). 그다음부터는 인터넷 없이 됩니다.' }),
       el('p', { innerHTML: '<b>넣을 경로는 따로 없습니다.</b> 파일은 폴더가 아니라 프로그램 저장소(IndexedDB, 이름 <code>dotmaker-ai</code>)에 들어갑니다. 아래 <b>저장된 AI 파일 지우기</b>로 지울 수 있습니다.' }),
       el('p', { innerHTML: '<b>직접 받아 넣기</b>(인터넷이 막힌 PC 등): 아래 <b>받는 주소</b>에서 파일을 받아(열리면 오른쪽 클릭 → \'다른 이름으로 링크 저장\') 어느 폴더에 두든 상관없이, <b>AI 파일 불러오기…</b>로 한꺼번에 고르면 됩니다. 파일은 크기로 알아보니 이름이 바뀌어도 괜찮지만, 내용은 그대로여야 합니다(넣을 때 sha256으로 원본과 같은지 확인합니다).' }),
-      el('p', { className: 'muted', textContent: '필요한 파일: 배경 분리 = 실행 도구 3개 + isnetis.onnx · AI 부위 선택 = 실행 도구 3개 + MobileSAM 모델 2개' }),
+      el('p', { className: 'muted', textContent: '필요한 파일: 배경 분리 = 실행 도구 3개 + isnetis.onnx' }),
       el('div', { className: 'table-wrap' }, table),
       actions,
       state.aiMessage && el('p', { className: 'note', textContent: state.aiMessage })),
@@ -1481,8 +1426,6 @@ function updateStatus() {
 }
 
 function update() {
-  // 실험 탭은 결과가 비어 있으면 먼저 만든다(저장·복사 버튼 상태가 결과를 보고 정해지므로 맨 앞에서).
-  if (state.stage === 'lab' && !state.lab.result && !state.operation) labRun();
   $('open').disabled = Boolean(state.busy);
   $('scale').disabled = Boolean(state.operation);
   $('file-name').textContent = activeFileName() ?? '';
@@ -1555,7 +1498,7 @@ for (const tab of document.querySelectorAll('[data-stage]')) {
   tab.onclick = () => { state.stage = tab.dataset.stage; update(); };
 }
 $('tabs').onkeydown = event => {
-  // 화면에 있는 탭만 오간다(목록에서 뺀 실험실 2 탭으로 가지 않게).
+  // 화면에 있는 탭만 오간다.
   const order = [...document.querySelectorAll('#tabs [data-stage]')].filter(tab => !tab.hidden).map(tab => tab.dataset.stage);
   const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
   if (!step) return;
@@ -1650,15 +1593,8 @@ async function loadTabFile(file, stage) {
   state.error = null;
   update();
   try {
-    // 실험실 2의 GIF 움짤 모드는 첫 장면만이 아니라 모든 프레임을 읽는다.
-    if (stage === 'lab2' && state.lab2.mode === 'gif' && /\.gif$/i.test(file.name)) {
-      lab2SetGifInput(new Uint8Array(await file.arrayBuffer()), file.name);
-      return;
-    }
     const picture = await loadPictureFile(file);
-    if (stage === 'lab2') { lab2SetInput(picture, file.name); state.notice = null; }
-    else if (stage === 'lab') setLabInput(picture, file.name);
-    else setCloudInput(picture, file.name);
+    setCloudInput(picture, file.name);
   } catch (error) {
     state.error = error.message;
   } finally {

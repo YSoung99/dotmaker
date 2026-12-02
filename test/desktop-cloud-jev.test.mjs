@@ -1,5 +1,5 @@
 // 설치판 업데이트(mac-updater.cjs), 클라우드 AI(cloud.js), JEV(jev-app.js·jev-core.js) 단위 시험.
-// cloud.js·jev-*.js는 ES 모듈이 아니라 vm으로 불러 함수를 꺼낸다(load-lab.mjs와 같은 방식).
+// cloud.js·jev-*.js는 ES 모듈이 아니라 vm으로 불러 함수를 꺼낸다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';

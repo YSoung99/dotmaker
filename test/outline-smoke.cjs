@@ -23,7 +23,7 @@ app.whenReady().then(async () => {
   console.log('도트 축소 방식 Electron 검증 통과', dotResize);
   const features = await window.webContents.executeJavaScript(featuresExpression);
   assert.deepEqual(features, featuresExpected);
-  console.log('새 기능·실험실 Electron 검증 통과', features);
+  console.log('새 기능 Electron 검증 통과', features);
   app.exit(0);
 }).catch(error => {
   console.error(error);

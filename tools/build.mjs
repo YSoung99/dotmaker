@@ -1,5 +1,5 @@
 // src/app.html에 코드를 넣어 파일 하나짜리 dist/도트메이커.html을 만든다.
-// - 화면(module): core.js + files.js + lab-core.js + maple.js(공용, SHARED 표시 사이) + app.js
+// - 화면(module): core.js + files.js(공용, SHARED 표시 사이) + app.js
 // - 작업자(text/plain, 화면이 Blob으로 띄움): 공용 부분 + ai.js + worker.js
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { buildAdaptive, buildImago } from './build-imago.mjs';
@@ -13,11 +13,11 @@ const pica = `/*! pica 10.0.3\n${read('node_modules/pica/LICENSE')}*/\n${read('n
 await buildAdaptive({ platform, arch });
 const parts = {
   '/*CORE*/': core,
-  '/*FILES*/': [read('src/files.js'), read('src/lab-core.js'), read('src/lab-extra.js'), read('src/gif.js'), read('src/lab2-tech.js'), read('src/maple.js')].join('\n'),
-  '/*AI*/': [read('src/ai.js'), read('src/mobile-sam.js'), read('src/jev-core.js')].join('\n'),
-  '/*WORKER*/': [await buildImago(), pica, read('src/dot-resize.js'), read('src/lab2-core.js'), read('src/worker.js')].join('\n'),
+  '/*FILES*/': read('src/files.js'),
+  '/*AI*/': [read('src/ai.js'), read('src/jev-core.js')].join('\n'),
+  '/*WORKER*/': [await buildImago(), pica, read('src/dot-resize.js'), read('src/worker.js')].join('\n'),
   '/*APP*/': [read('src/settings.js'), read('src/png.js').replace(/^export /gm, ''), read('src/cloud.js'),
-    read('src/jev-app.js'), read('src/lab.js'), read('src/lab2.js'), read('src/retouch.js'), read('src/app.js').replace('__VERSION__', version)].join('\n'),
+    read('src/jev-app.js'), read('src/retouch.js'), read('src/app.js').replace('__VERSION__', version)].join('\n'),
 };
 let html = read('src/app.html');
 for (const [mark, text] of Object.entries(parts)) {

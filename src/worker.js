@@ -1,7 +1,6 @@
 // 작업자(Web Worker): 변환과 AI를 화면과 따로 돌려 처리 중에도 창이 멈추지 않게 한다.
 // 일은 들어온 순서대로 하나씩 한다. 원본·캐릭터·선 지도는 여기 두고, 화면에는 결과 그림만 보낸다.
 let current = null; // { raw, wanted, upscaled, skipped, background, subject, faithful, whole, upscaleCache }
-let labCached = null; // { id, source } — 실험 탭에서 설정만 바꿀 때 원본 버퍼를 다시 복사하지 않게 캐시
 // 화면이 취소한 일 id. 일이 진행 단계(progress)를 알릴 때마다 보고 멈춘다.
 const cancelled = new Set();
 // 지금 열어 둔 그림(current)이 있어야 하는 일. 작업자를 새로 띄운 직후에는 current가 없다.
@@ -119,104 +118,6 @@ async function handle(job) {
       // 클라우드 AI에 보낼 캐릭터 그림
       const subject = picture(current.subject);
       self.postMessage({ id: job.id, type: 'done', subject }, [subject.bytes.buffer]);
-    } else if (job.type === 'cutout') {
-      // 실험 탭: 받은 그림에서 배경만 지운 캐릭터를 돌려준다(지금 열어 둔 그림은 건드리지 않는다).
-      const { image } = job;
-      let subject;
-      try {
-        subject = Subject.extract(image, null, true);
-      } catch (error) {
-        if (error.code !== 'needsMask') throw error;
-        subject = Subject.extract(image, await removeBackground(image, progress), true);
-      }
-      const cut = picture(subject);
-      self.postMessage({ id: job.id, type: 'done', subject: cut }, [cut.bytes.buffer]);
-    } else if (job.type === 'lab' || job.type === 'labBatch') {
-      // 실험 탭: 받은 그림을 그 탭 설정으로 도트로 바꾼다(lab-core.js). 지금 열어 둔 그림은 건드리지 않는다.
-      let source = job.source;
-      if (job.type === 'lab') {
-        if (source && job.sourceId) labCached = { id: job.sourceId, source };
-        else if (!source && labCached?.id === job.sourceId) source = labCached.source;
-      }
-      if (!source) throw new DotError('실험 탭 원본 이미지가 준비되지 않았습니다.');
-      const result = labCompute(source, job.options);
-      self.postMessage({ id: job.id, type: 'done', ...result }, [result.bytes.buffer]);
-    } else if (job.type === 'lab2') {
-      const region = job.rectangles ? lab2Region(job.source, job.rectangles) : job.options.region;
-      const result = lab2Compute(job.source, { ...job.options, region });
-      self.postMessage({ id: job.id, type: 'done', ...result }, [result.picture.bytes.buffer]);
-    } else if (job.type === 'lab2Elastic') {
-      const result = lab2ElasticCompute(job.source, job.options);
-      const reply = { id: job.id, type: 'done', ...result };
-      self.postMessage(reply, collectBuffers(reply));
-    } else if (job.type === 'lab2GridFix') {
-      const result = lab2FixGrid(job.source, job.options);
-      const reply = { id: job.id, type: 'done', ...result };
-      self.postMessage(reply, collectBuffers(reply));
-    } else if (job.type === 'lab2Gif') {
-      const t0 = Date.now();
-      const decoded = gifDecode(new Uint8Array(job.gifBytes));
-      const opts = job.options ?? {};
-      const first = decoded.frames[0];
-      const targetSize = Math.max(16, Math.min(200, Math.round(opts.size ?? 80)));
-      const maxDim = Math.max(first.w, first.h);
-      const cols = Math.max(1, Math.round((first.w / maxDim) * targetSize));
-      const rows = Math.max(1, Math.round((first.h / maxDim) * targetSize));
-      const sharedGrid = lab2BuildElasticGrid(first, cols, rows, { elastic: opts.elastic !== false });
-
-      let sharedPalette = Array.isArray(opts.customPalette) && opts.customPalette.length ? opts.customPalette : null;
-      if (!sharedPalette && opts.sharedPalette !== false) {
-        const sampleIndices = decoded.frames.length <= 4
-          ? decoded.frames.map((_, i) => i)
-          : [0, Math.floor(decoded.frames.length / 3), Math.floor((decoded.frames.length * 2) / 3), decoded.frames.length - 1];
-        const sampleW = cols, sampleH = rows * sampleIndices.length;
-        const sampleBytes = new Uint8ClampedArray(sampleW * sampleH * 4);
-        sampleIndices.forEach((fi, idx) => {
-          const r = lab2ElasticCompute(decoded.frames[fi], {
-            ...opts,
-            size: targetSize,
-            dither: 'none',
-            grid: sharedGrid,
-            customPalette: null,
-          });
-          sampleBytes.set(r.picture.bytes, idx * cols * rows * 4);
-        });
-        sharedPalette = lab2OklabWuPalette({ w: sampleW, h: sampleH, bytes: sampleBytes }, opts.colors ?? 24, {
-          collapseBW: opts.collapseBW !== false,
-          mergeThreshold: opts.paletteMerge ?? 0.03,
-        });
-      }
-
-      const outFrames = [];
-      for (let i = 0; i < decoded.frames.length; i++) {
-        progress(`GIF 프레임 도트화 중 (${i + 1}/${decoded.frames.length})`);
-        const f = decoded.frames[i];
-        const r = lab2ElasticCompute(f, {
-          ...opts,
-          size: targetSize,
-          grid: sharedGrid,
-          customPalette: sharedPalette,
-        });
-        outFrames.push({ w: r.picture.w, h: r.picture.h, bytes: r.picture.bytes, delayMs: f.delayMs });
-      }
-      progress('GIF89a 파일 묶는 중');
-      const gifBytes = gifEncode(outFrames, { loop: 0, palette: sharedPalette });
-      const previewFrame = { w: outFrames[0].w, h: outFrames[0].h, bytes: new Uint8ClampedArray(outFrames[0].bytes) };
-      const reply = {
-        id: job.id,
-        type: 'done',
-        gifBytes: gifBytes.buffer,
-        previewFrame,
-        frameCount: outFrames.length,
-        w: outFrames[0].w,
-        h: outFrames[0].h,
-        colors: sharedPalette ? sharedPalette.length : (opts.colors ?? 24),
-        ms: Date.now() - t0,
-      };
-      self.postMessage(reply, collectBuffers(reply));
-    } else if (job.type === 'samSelect') {
-      const mask = await samSelect(job.source, job.imageId, job.point, progress);
-      self.postMessage({ id: job.id, type: 'done', mask }, [mask.buffer]);
     } else if (job.type === 'cloud') {
       // 클라우드 AI 그림 마무리. 도트 그림(PixelLab)은 배경만 지우고, 아니면 지금 설정으로 도트화한다.
       const { image, w, h, settings, pixel } = job;

@@ -111,13 +111,13 @@ const retouch = {
   tool: 'pencil',
   color: '#1d1514',
   mirror: false,
-  layers: { dot: null, lab: null, lab2: null, repair: null }, // { base, w, h, bytes, undo, redo, swatches }
+  layers: { dot: null, repair: null }, // { base, w, h, bytes, undo, redo, swatches }
   hudEl: null,
   canvasEl: null,
 };
 
 function retouchLayer(stage, basePicture, create = false) {
-  if (!basePicture || !['dot', 'lab', 'lab2', 'repair'].includes(stage)) return null;
+  if (!basePicture || !['dot', 'repair'].includes(stage)) return null;
   const existing = retouch.layers[stage];
   if (existing && existing.base === basePicture) return existing;
   if (!create) return null;
@@ -143,7 +143,7 @@ function retouchResult(stage, basePicture) {
 
 function retouchReset(stage) {
   if (stage) retouch.layers[stage] = null;
-  else retouch.layers = { dot: null, lab: null, lab2: null, repair: null };
+  else retouch.layers = { dot: null, repair: null };
 }
 
 function retouchCountEdits(stage, basePicture) {
